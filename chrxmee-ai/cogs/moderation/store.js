@@ -1,4 +1,13 @@
-/* cogs/moderation/store.js — in-memory, fake sql */
+/* cogs/moderation/store.js — postgres-backed, synchronous cache in front.
+ *
+ * The moderation handlers run on every message / member event, so reads stay
+ * synchronous (defaults + cache) while every mutation is written through to
+ * Postgres. hydrate() loads the persisted rows back into the cache on boot.
+ */
+
+const schema = require("./schema");
+
+let pool = null;
 
 const configs = new Map();
 const cases = new Map();          // guildId -> Map<caseId, case>
@@ -6,12 +15,24 @@ const userCases = new Map();      // `${guildId}:${userId}` -> [caseId, ...]
 const warns = new Map();          // `${guildId}:${userId}` -> [{ id, caseId, at, expiresAt }]
 const notes = new Map();          // `${guildId}:${userId}` -> [{ id, modId, note, at }]
 const watchlist = new Map();      // `${guildId}:${userId}` -> { addedBy, reason, at }
-let caseCounter = new Map();      // guildId -> next number
+const caseCounter = new Map();    // guildId -> next number
 
-function logSQL(sql, params) {
-  console.log(`[SQL:mod] ${sql}`);
-  if (params) console.log(`[SQL:mod] params:`, JSON.stringify(params));
+function setPool(p) {
+  pool = p;
+  console.log("[moderation] pool attached:", !!pool);
 }
+function requirePool() {
+  if (!pool) throw new Error("moderation store: pool not attached");
+}
+
+/* fire-and-forget persistence — never blocks the sync API */
+function persist(promise, label) {
+  if (!promise) return;
+  Promise.resolve(promise).catch((err) =>
+    console.warn(`[moderation] persist ${label} failed:`, err.message)
+  );
+}
+const toDate = (ms) => (ms ? new Date(ms) : null);
 
 function defaultConfig(guildId) {
   return {
@@ -86,35 +107,181 @@ function defaultConfig(guildId) {
   };
 }
 
+/* ═══════════════════════════════════════════════════════════════
+   PERSISTENCE HELPERS
+   ═══════════════════════════════════════════════════════════════ */
+function saveConfig(guildId) {
+  if (!pool) return;
+  const config = configs.get(guildId);
+  if (!config) return;
+  persist(
+    pool.query(
+      `INSERT INTO moderation_config (guild_id, config, updated_at)
+       VALUES ($1, $2, NOW())
+       ON CONFLICT (guild_id) DO UPDATE SET config = $2, updated_at = NOW()`,
+      [guildId, JSON.stringify(config)]
+    ),
+    "config"
+  );
+}
+
+function saveCase(guildId, c) {
+  if (!pool) return;
+  persist(
+    pool.query(
+      `INSERT INTO mod_cases
+         (guild_id, case_id, type, target_id, mod_id, reason, duration,
+          created_at, expires_at, status, notes, ref_case)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+       ON CONFLICT (guild_id, case_id) DO UPDATE
+         SET status = $10, notes = $11, expires_at = $9`,
+      [
+        guildId, c.id, c.type, c.targetId, c.modId, c.reason, c.duration,
+        toDate(c.createdAt), toDate(c.expiresAt), c.status,
+        JSON.stringify(c.notes || []), c.refCase,
+      ]
+    ),
+    "case"
+  );
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   HYDRATE — load persisted state into the cache on boot
+   ═══════════════════════════════════════════════════════════════ */
+async function hydrate() {
+  requirePool();
+  await schema.ensureTables(pool);
+
+  const [cfgRes, caseRes, warnRes, noteRes, watchRes] = await Promise.all([
+    pool.query(`SELECT guild_id, config FROM moderation_config`),
+    pool.query(`SELECT * FROM mod_cases ORDER BY created_at ASC`),
+    pool.query(`SELECT * FROM mod_warns`),
+    pool.query(`SELECT * FROM mod_notes ORDER BY created_at ASC`),
+    pool.query(`SELECT * FROM mod_watchlist`),
+  ]);
+
+  configs.clear();
+  cases.clear();
+  userCases.clear();
+  warns.clear();
+  notes.clear();
+  watchlist.clear();
+  caseCounter.clear();
+
+  for (const row of cfgRes.rows) {
+    configs.set(String(row.guild_id), {
+      ...defaultConfig(String(row.guild_id)),
+      ...(row.config || {}),
+    });
+  }
+
+  for (const r of caseRes.rows) {
+    const guildId = String(r.guild_id);
+    if (!cases.has(guildId)) cases.set(guildId, new Map());
+    const c = {
+      id: r.case_id,
+      guildId,
+      type: r.type,
+      targetId: r.target_id,
+      modId: r.mod_id,
+      reason: r.reason || "no reason provided",
+      duration: r.duration != null ? Number(r.duration) : null,
+      createdAt: r.created_at ? new Date(r.created_at).getTime() : Date.now(),
+      expiresAt: r.expires_at ? new Date(r.expires_at).getTime() : null,
+      status: r.status || "active",
+      notes: Array.isArray(r.notes) ? r.notes : [],
+      refCase: r.ref_case || null,
+    };
+    cases.get(guildId).set(c.id, c);
+
+    const key = `${guildId}:${c.targetId}`;
+    if (!userCases.has(key)) userCases.set(key, []);
+    userCases.get(key).unshift(c.id);
+
+    const n = Number(String(c.id).replace(/\D/g, "")) || 0;
+    if (n > (caseCounter.get(guildId) || 0)) caseCounter.set(guildId, n);
+  }
+  for (const list of userCases.values()) list.sort().reverse();
+
+  for (const r of warnRes.rows) {
+    const key = `${r.guild_id}:${r.user_id}`;
+    if (!warns.has(key)) warns.set(key, []);
+    warns.get(key).push({
+      id: r.case_id,
+      caseId: r.case_id,
+      modId: r.mod_id,
+      reason: r.reason,
+      at: r.created_at ? new Date(r.created_at).getTime() : Date.now(),
+      expiresAt: r.expires_at ? new Date(r.expires_at).getTime() : null,
+    });
+  }
+
+  for (const r of noteRes.rows) {
+    const key = `${r.guild_id}:${r.user_id}`;
+    if (!notes.has(key)) notes.set(key, []);
+    notes.get(key).unshift({
+      id: r.id,
+      modId: r.mod_id,
+      note: r.note,
+      at: r.created_at ? new Date(r.created_at).getTime() : Date.now(),
+    });
+  }
+
+  for (const r of watchRes.rows) {
+    watchlist.set(`${r.guild_id}:${r.user_id}`, {
+      addedBy: r.mod_id,
+      reason: r.reason,
+      at: r.created_at ? new Date(r.created_at).getTime() : Date.now(),
+    });
+  }
+
+  console.log(
+    `[moderation] hydrated ${cfgRes.rowCount} config(s), ${caseRes.rowCount} case(s), ` +
+    `${warnRes.rowCount} warn(s), ${noteRes.rowCount} note(s), ${watchRes.rowCount} watched`
+  );
+}
+
 module.exports = {
+  setPool,
+  ensureTables: () => schema.ensureTables(pool),
+  hydrate,
+
   /* ── config ── */
   getConfig(guildId) {
+    guildId = String(guildId);
     if (!configs.has(guildId)) {
-      logSQL(`SELECT * FROM moderation_config WHERE guild_id=$1`, [guildId]);
       configs.set(guildId, defaultConfig(guildId));
     }
     return configs.get(guildId);
   },
   updateConfig(guildId, patch) {
+    guildId = String(guildId);
     const c = this.getConfig(guildId);
     Object.assign(c, patch, { updatedAt: Date.now() });
-    logSQL(`UPDATE moderation_config SET enabled=$1, log_channel=$2, escalation=$3, warn_expiry_days=$4 WHERE guild_id=$5`,
-      [c.enabled, c.logChannel, JSON.stringify(c.escalation), c.warnExpiryDays, guildId]);
+    saveConfig(guildId);
     return c;
   },
   resetConfig(guildId) {
-    logSQL(`DELETE FROM moderation_config WHERE guild_id=$1`, [guildId]);
+    guildId = String(guildId);
     configs.set(guildId, defaultConfig(guildId));
+    if (pool) {
+      persist(
+        pool.query(`DELETE FROM moderation_config WHERE guild_id = $1`, [guildId]),
+        "config reset"
+      );
+    }
     return configs.get(guildId);
   },
 
   /* ── cases ── */
   nextCaseId(guildId) {
+    guildId = String(guildId);
     const n = (caseCounter.get(guildId) || 0) + 1;
     caseCounter.set(guildId, n);
     return `MC-${String(n).padStart(4, '0')}`;
   },
   createCase(guildId, data) {
+    guildId = String(guildId);
     if (!cases.has(guildId)) cases.set(guildId, new Map());
     const id = this.nextCaseId(guildId);
     const c = {
@@ -134,25 +301,22 @@ module.exports = {
     const key = `${guildId}:${data.targetId}`;
     if (!userCases.has(key)) userCases.set(key, []);
     userCases.get(key).unshift(id);
-    logSQL(
-      `INSERT INTO mod_cases (guild_id, case_id, type, target_id, mod_id, reason, duration) VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-      [guildId, id, c.type, c.targetId, c.modId, c.reason, c.duration]
-    );
+    saveCase(guildId, c);
     return c;
   },
   getCase(guildId, caseId) {
-    logSQL(`SELECT * FROM mod_cases WHERE guild_id=$1 AND case_id=$2`, [guildId, caseId]);
-    return cases.get(guildId)?.get(caseId) || null;
+    return cases.get(String(guildId))?.get(caseId) || null;
   },
   updateCase(guildId, caseId, patch) {
+    guildId = String(guildId);
     const c = this.getCase(guildId, caseId);
     if (!c) return null;
     Object.assign(c, patch);
-    logSQL(`UPDATE mod_cases SET status=$1, notes=$2 WHERE case_id=$3`, [c.status, JSON.stringify(c.notes), caseId]);
+    saveCase(guildId, c);
     return c;
   },
   listCases(guildId, filter = {}) {
-    const all = [...(cases.get(guildId)?.values() || [])];
+    const all = [...(cases.get(String(guildId))?.values() || [])];
     let out = all;
     if (filter.targetId) out = out.filter(c => c.targetId === filter.targetId);
     if (filter.modId)    out = out.filter(c => c.modId === filter.modId);
@@ -161,15 +325,17 @@ module.exports = {
     return out.slice(0, filter.limit || 25);
   },
   recentCases(guildId, limit = 25) {
-    logSQL(`SELECT * FROM mod_cases WHERE guild_id=$1 ORDER BY created_at DESC LIMIT $2`, [guildId, limit]);
-    return [...(cases.get(guildId)?.values() || [])].sort((a, b) => b.createdAt - a.createdAt).slice(0, limit);
+    return [...(cases.get(String(guildId))?.values() || [])]
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .slice(0, limit);
   },
   caseCount(guildId) {
-    return cases.get(guildId)?.size || 0;
+    return cases.get(String(guildId))?.size || 0;
   },
 
   /* ── warns ── */
   addWarn(guildId, userId, warn) {
+    guildId = String(guildId);
     const key = `${guildId}:${userId}`;
     if (!warns.has(key)) warns.set(key, []);
     const list = warns.get(key);
@@ -177,20 +343,41 @@ module.exports = {
     const expiresAt = config.warnExpiryDays > 0 ? Date.now() + config.warnExpiryDays * 86400000 : null;
     const entry = { id: warn.caseId, caseId: warn.caseId, modId: warn.modId, reason: warn.reason, at: Date.now(), expiresAt };
     list.push(entry);
-    logSQL(`INSERT INTO mod_warns (guild_id, user_id, case_id, expires_at) VALUES ($1,$2,$3,$4)`, [guildId, userId, warn.caseId, expiresAt]);
+    if (pool) {
+      persist(
+        pool.query(
+          `INSERT INTO mod_warns (guild_id, user_id, case_id, mod_id, reason, created_at, expires_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7)
+           ON CONFLICT (guild_id, user_id, case_id) DO UPDATE
+             SET mod_id = $4, reason = $5, expires_at = $7`,
+          [guildId, userId, entry.caseId, entry.modId || null, entry.reason || null,
+           toDate(entry.at), toDate(entry.expiresAt)]
+        ),
+        "warn"
+      );
+    }
     return entry;
   },
   removeWarn(guildId, userId, caseId) {
+    guildId = String(guildId);
     const key = `${guildId}:${userId}`;
     const list = warns.get(key) || [];
     const idx = list.findIndex(w => w.caseId === caseId);
     if (idx === -1) return false;
     list.splice(idx, 1);
-    logSQL(`DELETE FROM mod_warns WHERE guild_id=$1 AND user_id=$2 AND case_id=$3`, [guildId, userId, caseId]);
+    if (pool) {
+      persist(
+        pool.query(
+          `DELETE FROM mod_warns WHERE guild_id = $1 AND user_id = $2 AND case_id = $3`,
+          [guildId, userId, caseId]
+        ),
+        "warn delete"
+      );
+    }
     return true;
   },
   listWarns(guildId, userId) {
-    const key = `${guildId}:${userId}`;
+    const key = `${String(guildId)}:${userId}`;
     const list = warns.get(key) || [];
     const now = Date.now();
     const active = list.filter(w => !w.expiresAt || w.expiresAt > now);
@@ -203,33 +390,63 @@ module.exports = {
 
   /* ── notes ── */
   addNote(guildId, userId, note) {
+    guildId = String(guildId);
     const key = `${guildId}:${userId}`;
     if (!notes.has(key)) notes.set(key, []);
     const entry = { id: `NOTE-${Date.now().toString(36)}`, ...note, at: Date.now() };
     notes.get(key).unshift(entry);
-    logSQL(`INSERT INTO mod_notes (guild_id, user_id, mod_id, note) VALUES ($1,$2,$3,$4)`, [guildId, userId, note.modId, note.note]);
+    if (pool) {
+      persist(
+        pool.query(
+          `INSERT INTO mod_notes (id, guild_id, user_id, mod_id, note, created_at)
+           VALUES ($1,$2,$3,$4,$5,$6)
+           ON CONFLICT (id) DO NOTHING`,
+          [entry.id, guildId, userId, entry.modId || null, entry.note || null, toDate(entry.at)]
+        ),
+        "note"
+      );
+    }
     return entry;
   },
   listNotes(guildId, userId) {
-    return notes.get(`${guildId}:${userId}`) || [];
+    return notes.get(`${String(guildId)}:${userId}`) || [];
   },
 
   /* ── watchlist ── */
   watch(guildId, userId, data) {
+    guildId = String(guildId);
     const key = `${guildId}:${userId}`;
-    watchlist.set(key, { addedBy: data.modId, reason: data.reason, at: Date.now() });
-    logSQL(`INSERT INTO mod_watchlist (guild_id, user_id, mod_id, reason) VALUES ($1,$2,$3,$4)`, [guildId, userId, data.modId, data.reason]);
+    const entry = { addedBy: data.modId, reason: data.reason, at: Date.now() };
+    watchlist.set(key, entry);
+    if (pool) {
+      persist(
+        pool.query(
+          `INSERT INTO mod_watchlist (guild_id, user_id, mod_id, reason, created_at)
+           VALUES ($1,$2,$3,$4,$5)
+           ON CONFLICT (guild_id, user_id) DO UPDATE SET mod_id = $3, reason = $4`,
+          [guildId, userId, entry.addedBy || null, entry.reason || null, toDate(entry.at)]
+        ),
+        "watch"
+      );
+    }
   },
   unwatch(guildId, userId) {
+    guildId = String(guildId);
     const key = `${guildId}:${userId}`;
     const had = watchlist.delete(key);
-    if (had) logSQL(`DELETE FROM mod_watchlist WHERE guild_id=$1 AND user_id=$2`, [guildId, userId]);
+    if (had && pool) {
+      persist(
+        pool.query(`DELETE FROM mod_watchlist WHERE guild_id = $1 AND user_id = $2`, [guildId, userId]),
+        "unwatch"
+      );
+    }
     return had;
   },
   isWatched(guildId, userId) {
-    return watchlist.has(`${guildId}:${userId}`);
+    return watchlist.has(`${String(guildId)}:${userId}`);
   },
   listWatchlist(guildId) {
+    guildId = String(guildId);
     const out = [];
     for (const [k, v] of watchlist) {
       const [gid, uid] = k.split(':');
@@ -240,6 +457,7 @@ module.exports = {
 
   /* ── stats ── */
   stats(guildId) {
+    guildId = String(guildId);
     const all = [...(cases.get(guildId)?.values() || [])];
     const byType = {};
     for (const c of all) byType[c.type] = (byType[c.type] || 0) + 1;

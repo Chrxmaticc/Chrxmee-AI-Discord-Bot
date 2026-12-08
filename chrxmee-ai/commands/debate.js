@@ -1,4 +1,5 @@
 const { SlashCommandBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } = require("discord.js");
+const { stripMassPings, NO_MENTIONS } = require("../utils/mentions");
 
 // ─── HYBRID MODELS (Groq primary, Navy backup) ───────────────────
 const MODELS = {
@@ -158,7 +159,13 @@ module.exports = {
         1024
       );
 
-      await thread.send(`🎙️ **Chromed AI (${modelLabel}):** ${opening}`);
+      const safeOpening = stripMassPings(opening);
+      for (const [i, chunk] of (safeOpening.match(/[\s\S]{1,1800}/g) || [safeOpening]).entries()) {
+        await thread.send({
+          content: i === 0 ? `🎙️ **Chromed AI (${modelLabel}):** ${chunk}` : chunk,
+          allowedMentions: NO_MENTIONS,
+        });
+      }
 
       const sides = new Map();
       sides.set(starter.id, starterSide);
@@ -203,11 +210,12 @@ module.exports = {
           1024
         );
 
-        if (response.length > 2000) {
-          const chunks = response.match(/[\s\S]{1,1900}/g);
-          for (const chunk of chunks) await thread.send(`🎙️ **Chromed AI:** ${chunk}`);
+        const safeResponse = stripMassPings(response);
+        if (safeResponse.length > 2000) {
+          const chunks = safeResponse.match(/[\s\S]{1,1900}/g);
+          for (const chunk of chunks) await thread.send({ content: `🎙️ **Chromed AI:** ${chunk}`, allowedMentions: NO_MENTIONS });
         } else {
-          await thread.send(` **Chromed AI:** ${response}`);
+          await thread.send({ content: ` **Chromed AI:** ${safeResponse}`, allowedMentions: NO_MENTIONS });
         }
       });
 

@@ -9,6 +9,7 @@ const {
   kiloChat, KiloError, KILO_MODELS, getKiloFreeModels, getKiloCap,
   callVision, extractImageUrls, VISION_MODELS,
 } = require("../tools");
+const { stripMassPings, NO_MENTIONS } = require("../utils/mentions");
 
 // ─── DEBUG TOGGLE ────────────────────────────────────────────
 const DEBUG_VISION = true;
@@ -901,6 +902,7 @@ async function sendAiReply(message, text, userId, client) {
 
   const filterResult = await globalSwearFilter(pool, finalText);
   finalText = filterResult.ok ? finalText : filterResult.text;
+  finalText = stripMassPings(finalText);
 
   if (premium?.embedMode) {
     try {
@@ -909,11 +911,11 @@ async function sendAiReply(message, text, userId, client) {
         .setAuthor({ name: message.author.username, iconURL: message.author.displayAvatarURL() })
         .setDescription(finalText)
         .setFooter({ text: "Chromed AI · 炫克人工智能" });
-      return message.reply({ embeds: [embed] }).catch(() => {});
+      return message.reply({ embeds: [embed], allowedMentions: NO_MENTIONS }).catch(() => {});
     } catch {}
   }
 
-  return message.reply(finalText).catch(() => {});
+  return message.reply({ content: finalText, allowedMentions: NO_MENTIONS }).catch(() => {});
 }
 
 /* ═══════════════════════════════════════════════════════════════
@@ -1052,7 +1054,7 @@ You HAVE seen the image. Never say "i can't see images" — you did. Just react 
         const toolResponse = await executeTool(tool.tool, tool.args, { message, client });
 
         if (typeof toolResponse === "string") {
-          return message.reply(toolResponse).catch(() => {});
+          return message.reply({ content: stripMassPings(toolResponse), allowedMentions: NO_MENTIONS }).catch(() => {});
         }
         if (toolResponse?.url) {
           return message.reply({ files: [{ attachment: toolResponse.url, name: toolResponse.name || "image.png" }] }).catch(() => {});

@@ -1,4 +1,5 @@
 const { SlashCommandBuilder, EmbedBuilder } = require("discord.js");
+const { stripMassPings } = require("../utils/mentions");
 
 const E = {
   success: "<:Verified_Icon:1527194184841167010>",
@@ -75,10 +76,10 @@ module.exports = {
       }
 
       const data = await response.json();
-      const code = data.choices?.[0]?.message?.content || "no code returned";
+      const code = stripMassPings(data.choices?.[0]?.message?.content || "no code returned");
 
-      // split if too long
-      const chunks = code.match(/[\s\S]{1,1900}/g) || [code];
+      // split if too long — embed field values max out at 1024 chars
+      const chunks = code.match(/[\s\S]{1,1000}/g) || [code];
 
       const embed = new EmbedBuilder()
         .setColor(0x7c7ce0)

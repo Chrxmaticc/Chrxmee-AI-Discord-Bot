@@ -1,4 +1,5 @@
 const { SlashCommandBuilder } = require("discord.js");
+const { stripMassPings, NO_MENTIONS } = require("../utils/mentions");
 
 module.exports = {
   data: new SlashCommandBuilder()
@@ -61,8 +62,10 @@ module.exports = {
       });
 
       const data = await response.json();
-      const summary = data.choices[0].message.content;
-      await interaction.editReply(`**Summary:**\n${summary}`);
+      let summary = stripMassPings(data.choices[0].message.content || "");
+      // message content caps at 2000 chars
+      if (summary.length > 1900) summary = summary.slice(0, 1897) + "...";
+      await interaction.editReply({ content: `**Summary:**\n${summary}`, allowedMentions: NO_MENTIONS });
     } catch (err) {
       await interaction.editReply("Failed to summarize.");
     }

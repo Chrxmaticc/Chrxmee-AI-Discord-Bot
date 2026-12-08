@@ -4,6 +4,7 @@
 const schema  = require("./schema");
 const learner = require("./learner");
 const speaker = require("./speaker");
+const { stripMassPings, USER_MENTIONS } = require("../../utils/mentions");
 
 const DEBUG = true;
 const log  = (...a) => { if (DEBUG) console.log("[persona/handler]", ...a); };
@@ -43,7 +44,7 @@ async function onMessageCreate(message, client) {
       if (!reply) return;
 
       log(`speak: sending reply`);
-      const sendOpts = { content: reply.text };
+      const sendOpts = { content: stripMassPings(reply.text), allowedMentions: USER_MENTIONS };
       if (reply.replyTo && !reply.mentioned) {
         sendOpts.reply = { messageReference: reply.replyTo, failIfNotExists: false };
       }

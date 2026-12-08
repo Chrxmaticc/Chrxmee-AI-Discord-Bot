@@ -1,4 +1,5 @@
 const { SlashCommandBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } = require("discord.js");
+const { stripMassPings, NO_MENTIONS } = require("../utils/mentions");
 
 // ─── HYBRID MODELS (Navy primary, Groq backup) ───────────────────
 const MODELS = {
@@ -119,7 +120,7 @@ module.exports = {
     const messages = [{ role: "system", content: systemPrompt }, ...history, { role: "user", content: question }];
 
     try {
-      const answer = await callAI(modelKey, messages, 0.75, 1024);
+      const answer = stripMassPings(await callAI(modelKey, messages, 0.75, 1024));
 
       // Store history
       history.push({ role: "user", content: question });
@@ -129,17 +130,18 @@ module.exports = {
       interaction.client.memory.set(userId, userData);
 
       const modelLabel = MODELS[modelKey]?.label || "Genius";
-      const replyText = `> **Q:** ${question}\n**Chromed AI (${modelLabel}):** ${answer}`;
+      const shortQuestion = question.length > 300 ? question.slice(0, 300) + "..." : question;
+      const replyText = `> **Q:** ${shortQuestion}\n**Chromed AI (${modelLabel}):** ${answer}`;
 
-      if (answer.length > 1900) {
-        const chunks = answer.match(/[\s\S]{1,1900}/g);
-        const first = `> **Q:** ${question}\n**Chromed AI (${modelLabel}):** ${chunks[0]}...`;
-        if (isButtonSim) await interaction.followUp(first);
-        else await interaction.editReply(first);
-        for (let i = 1; i < chunks.length; i++) await interaction.followUp(chunks[i]);
+      if (replyText.length > 1900) {
+        const chunks = answer.match(/[\s\S]{1,1400}/g) || [answer];
+        const first = `> **Q:** ${shortQuestion}\n**Chromed AI (${modelLabel}):** ${chunks[0]}...`;
+        if (isButtonSim) await interaction.followUp({ content: first, allowedMentions: NO_MENTIONS });
+        else await interaction.editReply({ content: first, allowedMentions: NO_MENTIONS });
+        for (let i = 1; i < chunks.length; i++) await interaction.followUp({ content: chunks[i], allowedMentions: NO_MENTIONS });
       } else {
-        if (isButtonSim) await interaction.followUp(replyText);
-        else await interaction.editReply(replyText);
+        if (isButtonSim) await interaction.followUp({ content: replyText, allowedMentions: NO_MENTIONS });
+        else await interaction.editReply({ content: replyText, allowedMentions: NO_MENTIONS });
       }
     } catch (err) {
       console.error("Ask error:", err.message);

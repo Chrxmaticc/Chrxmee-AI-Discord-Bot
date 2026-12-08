@@ -119,22 +119,6 @@ client.setMaxListeners(0);
 
 // Register the speech event (this allows the bot to "hear")
 addSpeechEvent(client);
-const { Shoukaku, Connectors } = require('shoukaku');
-
-const Nodes = [
-  {
-    name: 'chrxmee-lavalink',
-    url: 'chrxmee-lavalink-j7u3.onrender.com:443', // dont forget to change port to 443 if it dont work. reminder #1.
-    auth: 'chrxmaticc2026',
-    secure: true 
-  }
-];
-
-const shoukaku = new Shoukaku(new Connectors.DiscordJS(client), Nodes);
-client.shoukaku = shoukaku;
-
-shoukaku.on('ready', (name) => console.log(`[Lavalink] node ${name} is ready!`));
-shoukaku.on('error', (name, error) => console.error(`[Lavalink] node ${name} error:`, error));
 
 // ==================== POSTGRES POOL ====================
 const pool = new Pool({
@@ -163,6 +147,17 @@ setInterval(async () => {
 }, 30000);
 
 client.pool = pool;
+
+// attach the postgres pool to every DB-backed cog at boot, so slash commands
+// and events never depend on a specific ready-listener having run first.
+for (const cogName of ["economy", "gambling", "pets", "automation", "verification", "moderation"]) {
+  try {
+    const cog = require(`./cogs/${cogName}`);
+    if (cog?.store?.setPool) cog.store.setPool(pool);
+  } catch (err) {
+    console.error(`[boot] ${cogName} pool attach failed:`, err.message);
+  }
+}
 
 // ==================== SNIPE SYSTEM ====================
 client.on("messageDelete", (message) => {
@@ -208,6 +203,10 @@ const eventFiles = fs.readdirSync(eventsPath).filter((file) => file.endsWith(".j
 for (const file of eventFiles) {
   const filePath = path.join(eventsPath, file);
   const event = require(filePath);
+  // some files in events/ are shared helpers (xpHelper.js), not events
+  if (typeof event.name !== "string" || typeof event.execute !== "function") {
+    continue;
+  }
   if (event.once) {
     client.once(event.name, (...args) => event.execute(...args, client));
   } else {
@@ -1363,6 +1362,16 @@ console.log("swear_block table ready");
     console.log("Test query worked:", res.rows);
     pgClient.release();
     console.log("All tables ready — pool pre-warmed successfully");
+
+    // ─── MODERATION DB ───────────────────────────────────────
+    try {
+      const moderationStore = require("./cogs/moderation").store;
+      moderationStore.setPool(pool);
+      await moderationStore.hydrate();
+      console.log("[moderation] database ready — configs, cases, warns, notes, watchlist hydrated");
+    } catch (err) {
+      console.error("[moderation] database init failed:", err.message);
+    }
 
     // Inject Rich Presence buttons (Join Server + Watch Twitch)
     try {

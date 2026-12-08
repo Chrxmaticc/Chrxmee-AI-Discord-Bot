@@ -4,6 +4,7 @@
 const { DEFAULTS, CONTEXT_WINDOW } = require("./constants");
 const store   = require("./store");
 const blocked = require("./blocked");
+const { stripMassPings } = require("../../utils/mentions");
 
 const DEBUG = true;
 const log  = (...a) => { if (DEBUG) console.log("[persona/speaker]", ...a); };
@@ -342,6 +343,7 @@ function cleanOutput(raw) {
   out = out.replace(/,\s*[^.!?]{0,40}$/, "");
   out = out.replace(/\s+\w{1,2}$/, "");
   out = out.replace(/\s{2,}/g, " ").trim();
+  out = stripMassPings(out);
   if (!out || out.length < 8) return null;
   if (out.length > 1900) out = out.slice(0, 1900) + "…";
   return out;
