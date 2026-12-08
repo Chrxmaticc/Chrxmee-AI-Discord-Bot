@@ -10,6 +10,7 @@ const {
   callVision, extractImageUrls, VISION_MODELS,
 } = require("../tools");
 const { stripMassPings, NO_MENTIONS } = require("../utils/mentions");
+const aiSettings = require("../cogs/ai/settings");
 
 // ─── DEBUG TOGGLE ────────────────────────────────────────────
 const DEBUG_VISION = true;
@@ -969,7 +970,19 @@ module.exports = {
       imageUrls = [];
     }
 
+    // vision is opt-in: never auto-reply to an image unless the user or server
+    // turned it on in /ai settings (off by default).
+    let visionOn = false;
     if (imageUrls.length > 0) {
+      try {
+        visionOn = await aiSettings.visionEnabled(pool, userId, guildId);
+      } catch {
+        visionOn = false;
+      }
+      vLog(`vision setting: ${visionOn ? "on" : "off"} — ${visionOn ? "replying" : "ignoring image"}`);
+    }
+
+    if (imageUrls.length > 0 && visionOn) {
       if (message.reference?.message_id) {
         try {
           const ref = message.reference.resolved || message.reference.cachedMessage || await message.channel.messages.fetch(message.reference.message_id);
@@ -1108,6 +1121,8 @@ You HAVE seen the image. Never say "i can't see images" — you did. Just react 
         if (isMentioned) {
           const cleanContent = message.content.replace(/<@!?[0-9]+>/g, "").trim();
           if (!cleanContent) {
+            // image-only ping while vision is off — don't reply
+            if (imageUrls.length > 0 && !visionOn) return;
             return message.reply("Hey! How can I help?").catch(() => {});
           }
           if (!checkSmartRateLimit(userId)) return;
@@ -1150,8 +1165,16 @@ You HAVE seen the image. Never say "i can't see images" — you did. Just react 
             }
 
             const smartCtx = await gatherSmartContext(message, client);
-            const modelKey = pickSmartModel(cleanContent, userData, smartCtx);
-            const modeKey = userData.mode || DEFAULT_MODE;
+            let modelKey = pickSmartModel(cleanContent, userData, smartCtx);
+            let modeKey = userData.mode || DEFAULT_MODE;
+
+            // /ai settings override the legacy per-user values when set.
+            try {
+              const prefs = await aiSettings.resolve(pool, userId, guildId);
+              if (prefs.model && MODELS[prefs.model]) modelKey = prefs.model;
+              if (prefs.mode && MODES[prefs.mode]) modeKey = prefs.mode;
+              if (prefs.customPrompt) customPrompt = prefs.customPrompt;
+            } catch {}
 
             let systemPrompt = buildSystemPrompt(
               modelKey, modeKey, customPrompt, personalInfo, false, smartCtx
@@ -1244,6 +1267,8 @@ You HAVE seen the image. Never say "i can't see images" — you did. Just react 
       return message.reply("👋 Conversation ended and saved!").catch(() => {});
     }
 
+    if (!message.content.trim() && imageUrls.length > 0 && !visionOn) return;
+
     userData.lastActivity = now;
     client.memory.set(activeSessionUser, userData);
 
@@ -1281,13 +1306,22 @@ You HAVE seen the image. Never say "i can't see images" — you did. Just react 
     }
 
     const smartCtx = await gatherSmartContext(message, client);
-    const modelKey = userData.modelExplicit ? (userData.model || DEFAULT_MODEL)
+    let modelKey = userData.modelExplicit ? (userData.model || DEFAULT_MODEL)
       : pickSmartModel(message.content, userData, smartCtx);
-    const modeKey = userData.mode || DEFAULT_MODE;
+    let modeKey = userData.mode || DEFAULT_MODE;
+    let sessionPrompt = userData.customPrompt || "";
     const isGroup = userData.chatMode === "group";
 
+    // /ai settings override the legacy per-user values when set.
+    try {
+      const prefs = await aiSettings.resolve(pool, userId, guildId);
+      if (prefs.model && MODELS[prefs.model]) modelKey = prefs.model;
+      if (prefs.mode && MODES[prefs.mode]) modeKey = prefs.mode;
+      if (prefs.customPrompt) sessionPrompt = prefs.customPrompt;
+    } catch {}
+
     let systemPrompt = buildSystemPrompt(
-      modelKey, modeKey, userData.customPrompt || "", personalInfo, isGroup, smartCtx
+      modelKey, modeKey, sessionPrompt, personalInfo, isGroup, smartCtx
     ) + toolFailureNote;
 
     // ── CAVEMAN MODE INJECTION (SESSION) ──

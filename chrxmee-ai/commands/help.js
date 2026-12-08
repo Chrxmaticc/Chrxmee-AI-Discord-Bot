@@ -4,7 +4,7 @@ const MODULES = {
   ai: {
     label: "AI & Chat",
     emoji: "<:Chrxmaticc_AI:1480094799292928132>",
-    commands: ["ask", "chat", "mode", "model", "custom-interactions", "brain-dump", "clear-brain", "history", "summarize", "translate", "dream", "debate", "debate-topic", "oracle", "quote", "vibe-check", "code-generate"],
+    commands: ["ai", "ask", "chat", "imagine", "mode", "model", "custom-interactions", "brain-dump", "clear-brain", "history", "summarize", "translate", "dream", "debate", "debate-topic", "oracle", "quote", "vibe-check", "code-generate"],
     color: 0x9146ff
   },
   fun: {

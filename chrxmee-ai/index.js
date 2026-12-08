@@ -1363,6 +1363,14 @@ console.log("swear_block table ready");
     pgClient.release();
     console.log("All tables ready — pool pre-warmed successfully");
 
+    // ─── AI SETTINGS DB ──────────────────────────────────────
+    try {
+      await require("./cogs/ai/settings").ensureTables(pool);
+      console.log("[ai] user + server settings tables ready (vision off by default)");
+    } catch (err) {
+      console.error("[ai] settings init failed:", err.message);
+    }
+
     // ─── MODERATION DB ───────────────────────────────────────
     try {
       const moderationStore = require("./cogs/moderation").store;
