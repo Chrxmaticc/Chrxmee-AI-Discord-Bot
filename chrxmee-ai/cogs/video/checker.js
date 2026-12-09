@@ -45,12 +45,31 @@ async function checkFeed(client, feed, opts = {}) {
       return { ok: false, error: "no videos found at the source", posted: 0 };
     }
 
-    // First sync: remember what is already published, do not spam old videos.
+    console.log(
+      `[video] feed #${feed.id} read ${items.length} item(s), newest: ${items[0]?.title || "untitled"}`
+    );
+
+    // First sync: save the videos that were already up before the feed was
+    // added. A video released after the feed was added still posts, even if
+    // the first successful check happens later (for example after an outage).
     if (!feed.lastChecked) {
-      const ids = items.slice(0, 300).map((item) => item.id);
-      await store.markSeen(feed.id, ids).catch(() => {});
-      await store.markChecked(feed.id, { lastVideo: slim(items[0]) }).catch(() => {});
-      return { ok: true, baseline: true, posted: 0, seen: ids.length };
+      const cutoff = (Number(feed.createdAt) || Date.now()) + 60_000;
+      const current = items.slice(0, 300);
+      const older = current.filter((item) => {
+        const at = item.published ? new Date(item.published).getTime() : NaN;
+        return !Number.isFinite(at) || at <= cutoff;
+      });
+
+      if (older.length) await store.markSeen(feed.id, older.map((item) => item.id)).catch(() => {});
+
+      if (older.length === current.length) {
+        await store.markChecked(feed.id, { lastVideo: slim(items[0]) }).catch(() => {});
+        return { ok: true, baseline: true, posted: 0, seen: older.length, newest: slim(items[0]) };
+      }
+
+      console.log(
+        `[video] feed #${feed.id} first check found ${current.length - older.length} video(s) newer than the feed`
+      );
     }
 
     const candidates = items.slice(0, 120);
@@ -59,7 +78,7 @@ async function checkFeed(client, feed, opts = {}) {
 
     if (!fresh.length) {
       await store.markChecked(feed.id, { lastVideo: slim(items[0]) }).catch(() => {});
-      return { ok: true, posted: 0, fresh: 0 };
+      return { ok: true, posted: 0, fresh: 0, newest: slim(items[0]) };
     }
 
     const skipped = fresh.filter((item) => !passesFilters(feed, item));
@@ -86,7 +105,7 @@ async function checkFeed(client, feed, opts = {}) {
       .catch(() => {});
     if (!errors.length) await store.pruneSeen(feed.id).catch(() => {});
 
-    return { ok: true, posted, fresh: fresh.length, errors };
+    return { ok: true, posted, fresh: fresh.length, errors, newest: slim(items[0]) };
   } finally {
     inFlight.delete(feed.id);
   }

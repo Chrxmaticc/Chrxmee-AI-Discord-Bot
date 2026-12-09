@@ -727,7 +727,9 @@ module.exports = {
           } else if (result.error) {
             lines.push(`#${feed.id} ${platformLabel(feed.platform)}: error \u2014 ${clip(result.error, 120)}`);
           } else {
-            lines.push(`#${feed.id} ${platformLabel(feed.platform)}: ${result.posted} posted, ${result.fresh ?? 0} new found.`);
+            lines.push(
+              `#${feed.id} ${platformLabel(feed.platform)}: ${result.posted} posted, ${result.fresh ?? 0} new found. newest: ${clip(result.newest?.title || "none", 60)}`
+            );
           }
         }
 

@@ -1,7 +1,22 @@
 /* cogs/video/feed.js — read public feeds and pages. No platform API keys. */
 
-const UA = "Mozilla/5.0 (compatible; ChrxmeeBot/1.0; +https://discord.gg/chrxmaticc)";
+// Real browser user agents. YouTube blocks many bot user agents and some
+// datacenter IPs, so every request can try a different browser identity.
+const BROWSER_UAS = [
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
+  "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36",
+];
+const CONSENT_COOKIE = "CONSENT=YES+cb.20210328-17-p0.en+FX+000; SOCS=CAI";
 const FETCH_TIMEOUT_MS = 15_000;
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isYoutubeUrl(url) {
+  return /(^|\.)youtube\.com\//i.test(String(url)) || /youtu\.be\//i.test(String(url));
+}
 
 const PLATFORMS = {
   youtube: { label: "YouTube", kind: "feed", hint: "@handle, channel URL or UC... id" },
@@ -74,27 +89,50 @@ function absolute(url, base) {
 }
 
 async function fetchText(url, opts = {}) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), opts.timeout || FETCH_TIMEOUT_MS);
-  try {
-    const res = await fetch(url, {
-      signal: controller.signal,
-      redirect: "follow",
-      headers: {
-        "user-agent": UA,
-        accept: "application/rss+xml, application/atom+xml, application/xml, text/xml, text/html, */*",
-        "accept-language": "en-US,en;q=0.9",
-        ...(opts.headers || {}),
-      },
-    });
-    if (!res.ok) throw new Error(`source returned HTTP ${res.status}`);
-    return await res.text();
-  } catch (err) {
-    if (err.name === "AbortError") throw new Error("the source took too long to answer");
-    throw err;
-  } finally {
-    clearTimeout(timer);
+  const tries = Math.max(1, Number(opts.tries) || (isYoutubeUrl(url) ? 3 : 2));
+  let lastError = null;
+
+  for (let attempt = 0; attempt < tries; attempt += 1) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), opts.timeout || FETCH_TIMEOUT_MS);
+    try {
+      const res = await fetch(url, {
+        signal: controller.signal,
+        redirect: "follow",
+        headers: {
+          "user-agent": BROWSER_UAS[attempt % BROWSER_UAS.length],
+          accept:
+            "text/html,application/xhtml+xml,application/xml;q=0.9,application/rss+xml,application/atom+xml,*/*;q=0.8",
+          "accept-language": "en-US,en;q=0.9",
+          "cache-control": "no-cache",
+          pragma: "no-cache",
+          ...(isYoutubeUrl(url) ? { cookie: CONSENT_COOKIE } : {}),
+          ...(opts.headers || {}),
+        },
+      });
+
+      if (!res.ok) {
+        const body = await res.text().catch(() => "");
+        const detail = body.replace(/\s+/g, " ").trim().slice(0, 120);
+        const error = new Error(`source returned HTTP ${res.status}${detail ? ` (${detail})` : ""}`);
+        // Retry the errors that often go away with another address or identity.
+        if ((res.status === 403 || res.status === 429 || res.status >= 500) && attempt + 1 < tries) {
+          lastError = error;
+          await sleep(500 * (attempt + 1));
+          continue;
+        }
+        throw error;
+      }
+      return await res.text();
+    } catch (err) {
+      lastError = err.name === "AbortError" ? new Error("the source took too long to answer") : err;
+      if (attempt + 1 < tries) await sleep(500 * (attempt + 1));
+    } finally {
+      clearTimeout(timer);
+    }
   }
+
+  throw lastError || new Error("the source did not answer");
 }
 
 function parseFeed(xml, baseUrl) {
@@ -220,6 +258,18 @@ function youtubeFeed(channelId) {
   return `https://www.youtube.com/feeds/videos.xml?channel_id=${channelId}`;
 }
 
+function youtubeFeedUrls(channelId) {
+  if (!channelId || !/^UC[\w-]{22}$/.test(channelId)) return [];
+  return [`https://www.youtube.com/feeds/videos.xml?channel_id=${channelId}`];
+}
+
+// YouTube serves the feed with `cache-control: max-age=900`, so a plain
+// request can be 15 minutes old. A changing query string skips that cache.
+function freshFeedUrl(url) {
+  const bucket = Math.floor(Date.now() / 300_000);
+  return `${url}${url.includes("?") ? "&" : "?"}_cb=${bucket}`;
+}
+
 async function resolveYoutube(account) {
   const raw = String(account || "").trim();
   const idInAccount = raw.match(/(?:channel_id=|channel\/)(UC[\w-]{22})/) || raw.match(/(UC[\w-]{22})/);
@@ -227,22 +277,170 @@ async function resolveYoutube(account) {
     return { channelId: idInAccount[1], feedUrl: youtubeFeed(idInAccount[1]) };
   }
 
-  const pageUrl = /^https?:\/\//i.test(raw)
-    ? raw
-    : `https://www.youtube.com/@${raw.replace(/^@/, "")}`;
+  let pageUrl;
+  if (/^https?:\/\//i.test(raw)) pageUrl = raw;
+  else if (raw.startsWith("@")) pageUrl = `https://www.youtube.com/${raw}`;
+  else pageUrl = `https://www.youtube.com/@${raw}`;
 
-  const html = await fetchText(pageUrl);
-  const found =
-    html.match(/"channelId":"(UC[\w-]{22})"/) ||
-    html.match(/channel\/(UC[\w-]{22})/) ||
-    html.match(/<meta\s+itemprop="identifier"\s+content="(UC[\w-]{22})"/i);
+  let lastError = null;
+  const pages = [pageUrl, `${pageUrl.replace(/\/+$/, "")}/videos`];
 
-  if (!found) {
-    throw new Error(
-      "could not find the YouTube channel id. use the full channel URL or the UC... id."
-    );
+  for (const url of pages) {
+    try {
+      const html = await fetchText(url);
+      const found =
+        html.match(/<link[^>]*rel=["']canonical["'][^>]*href=["'][^"']*channel\/(UC[\w-]{22})/i) ||
+        html.match(/<link[^>]*href=["'][^"']*channel\/(UC[\w-]{22})[^"']*["'][^>]*rel=["']canonical["']/i) ||
+        html.match(/<meta\s+itemprop=["']identifier["']\s+content=["'](UC[\w-]{22})["']/i) ||
+        html.match(/"externalId":"(UC[\w-]{22})"/) ||
+        html.match(/"channelId":"(UC[\w-]{22})"/) ||
+        html.match(/channel\/(UC[\w-]{22})/);
+      if (found) return { channelId: found[1], feedUrl: youtubeFeed(found[1]) };
+    } catch (err) {
+      lastError = err;
+    }
   }
-  return { channelId: found[1], feedUrl: youtubeFeed(found[1]) };
+
+  throw new Error(
+    `could not find the YouTube channel id${lastError ? ` (${lastError.message})` : ""}. use the full channel URL or the UC... id.`
+  );
+}
+
+/** Read the public /videos page when the XML feed is blocked or stale. */
+async function fetchYoutubePage(feed, channelId) {
+  const handle = String(feed.account || "").trim();
+  const pages = [];
+
+  if (channelId) pages.push(`https://www.youtube.com/channel/${channelId}/videos`);
+  if (/^https?:\/\//i.test(handle)) pages.push(handle.replace(/\/+$/, "") + "/videos");
+  else if (handle) pages.push(`https://www.youtube.com/@${handle.replace(/^@/, "")}/videos`);
+
+  let lastError = null;
+  for (const url of pages) {
+    try {
+      const html = await fetchText(url);
+      const items = parseYoutubePage(html);
+      if (items.length) return items;
+      lastError = new Error("the channel page showed no videos");
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  throw lastError || new Error("the channel page showed no videos");
+}
+
+function decodeJsonText(text) {
+  try {
+    return JSON.parse(`"${text}"`);
+  } catch {
+    return String(text || "");
+  }
+}
+
+function relativeDate(text) {
+  const m = String(text || "").match(
+    /(\d+)\s*(month|minute|hour|week|year|mo|min|sec|s|m|h|d|w|y)s?\s+ago/i
+  );
+  if (!m) return null;
+  const unit = m[2].toLowerCase();
+  const table = {
+    s: 1e3,
+    sec: 1e3,
+    m: 60e3,
+    min: 60e3,
+    h: 36e5,
+    hour: 36e5,
+    d: 864e5,
+    day: 864e5,
+    w: 6048e5,
+    week: 6048e5,
+    mo: 2592e6,
+    month: 2592e6,
+    y: 31536e6,
+    year: 31536e6,
+  };
+  return new Date(Date.now() - Number(m[1]) * (table[unit] || 0)).toISOString();
+}
+
+/** Read video cards from a YouTube channel page (old and new layouts). */
+function parseYoutubePage(html) {
+  const items = [];
+  const seen = new Set();
+  const page = String(html || "");
+
+  const add = (id, rawTitle, block) => {
+    if (!id || seen.has(id)) return;
+    seen.add(id);
+    const title = stripTags(decodeJsonText(rawTitle || "")) || "untitled";
+    const ago = block ? block.match(/"content"\s*:\s*"([^"]{0,30}?\bago)"/i) : null;
+    items.push({
+      id,
+      title,
+      url: `https://www.youtube.com/watch?v=${id}`,
+      published: ago ? relativeDate(ago[1]) : null,
+      author: null,
+      description: null,
+      thumbnail: `https://i.ytimg.com/vi/${id}/hqdefault.jpg`,
+    });
+  };
+
+  // current layout: lockupViewModel cards
+  for (const block of page.split('"lockupViewModel":').slice(1)) {
+    if (items.length >= 30) break;
+    const id =
+      block.match(/^\s*\{\s*"contentId"\s*:\s*"([\w-]{11})"/) ||
+      block.match(/i\.ytimg\.com\/vi\/([\w-]{11})\//);
+    if (!id) continue;
+    const title = block.match(
+      /"lockupMetadataViewModel"\s*:\s*\{\s*"title"\s*:\s*\{\s*"content"\s*:\s*"((?:[^"\\]|\\.)*)"/
+    );
+    add(id[1], title ? title[1] : "", block);
+  }
+
+  // older layout: videoRenderer cards
+  for (const block of page.split('"videoRenderer":').slice(1)) {
+    if (items.length >= 30) break;
+    const id = block.match(/^\s*\{\s*"videoId"\s*:\s*"([\w-]{11})"/);
+    if (!id) continue;
+    const title = block.match(
+      /"title"\s*:\s*\{\s*"runs"\s*:\s*\[\s*\{\s*"text"\s*:\s*"((?:[^"\\]|\\.)*)"/
+    );
+    add(id[1], title ? title[1] : "", block);
+  }
+
+  return items;
+}
+
+async function fetchYoutubeItems(feed) {
+  const channelId =
+    feed.resolvedId ||
+    (String(feed.feedUrl || "").match(/(UC[\w-]{22})/) || [])[1] ||
+    null;
+
+  const urls = youtubeFeedUrls(channelId).map(freshFeedUrl);
+  if (!urls.length && feed.feedUrl) urls.push(freshFeedUrl(feed.feedUrl));
+
+  const errors = [];
+  for (const url of urls) {
+    try {
+      const xml = await fetchText(url);
+      const items = parseFeed(xml, url);
+      if (items.length) return items;
+      errors.push(`${url}: the feed was empty`);
+    } catch (err) {
+      errors.push(`${url}: ${err.message}`);
+    }
+  }
+
+  try {
+    const items = await fetchYoutubePage(feed, channelId);
+    console.log(`[video] youtube page fallback returned ${items.length} video(s)`);
+    return items;
+  } catch (err) {
+    errors.push(`channel page: ${err.message}`);
+  }
+
+  throw new Error(`YouTube did not answer. ${errors.join(" | ")}`.slice(0, 500));
 }
 
 function pageSource(platform, account) {
@@ -353,6 +551,8 @@ async function resolveSource({ platform, account, feedUrl, matchText }) {
 }
 
 async function fetchItems(feed) {
+  if (feed.platform === "youtube") return fetchYoutubeItems(feed);
+
   const text = await fetchText(feed.feedUrl);
   if (!text || text.length < 40) throw new Error("the source returned an empty page");
   if (feed.sourceKind === "page") {
@@ -375,6 +575,9 @@ module.exports = {
   fetchText,
   fetchItems,
   parseFeed,
+  parseYoutubePage,
+  fetchYoutubePage,
+  youtubeFeedUrls,
   extractLinks,
   resolveSource,
   parseColor,
