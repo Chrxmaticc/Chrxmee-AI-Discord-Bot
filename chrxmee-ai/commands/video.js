@@ -12,6 +12,7 @@ const {
   DEFAULT_MESSAGE,
   PLACEHOLDER_LIST,
   buildPayload,
+  resolveTargetChannel,
   sendAnnouncement,
   sampleItem,
 } = require("../cogs/video/announce");
@@ -406,6 +407,13 @@ module.exports = {
           return fail(interaction, "only admins can start a new feed until a default channel is set.");
         }
 
+        const useEmbed = interaction.options.getBoolean("embed") ?? defaults.useEmbed;
+        try {
+          await resolveTargetChannel(interaction.client, { channelId, useEmbed });
+        } catch (err) {
+          return fail(interaction, `I cannot post in <#${channelId}>: ${err.message}`);
+        }
+
         const [guildCount, ownerCount] = await Promise.all([
           store.countForGuild(guildId),
           store.countForOwner(guildId, interaction.user.id),
@@ -451,7 +459,7 @@ module.exports = {
           matchText: resolved.matchText,
           channelId,
           message: interaction.options.getString("message") ?? defaults.message,
-          useEmbed: interaction.options.getBoolean("embed") ?? defaults.useEmbed,
+          useEmbed,
           color: colorHex || defaults.color,
           pingRole: interaction.options.getRole("ping_role")?.id ?? defaults.pingRole,
           pingEveryone,
@@ -518,7 +526,17 @@ module.exports = {
         if (account !== null) patch.account = account;
         if (feedUrl !== null) patch.feedUrl = feedUrl;
         if (match !== null) patch.matchText = match;
-        if (channel) patch.channelId = channel.id;
+        if (channel) {
+          try {
+            await resolveTargetChannel(interaction.client, {
+              channelId: channel.id,
+              useEmbed: embedOn ?? feed.useEmbed,
+            });
+          } catch (err) {
+            return fail(interaction, `I cannot post in <#${channel.id}>: ${err.message}`);
+          }
+          patch.channelId = channel.id;
+        }
         if (message !== null) patch.message = message;
         if (embedOn !== null) patch.useEmbed = embedOn;
         if (color) {
@@ -725,10 +743,12 @@ module.exports = {
           if (result.baseline) {
             lines.push(`#${feed.id} ${platformLabel(feed.platform)}: saved ${result.seen} current videos, new ones post from now.`);
           } else if (result.error) {
-            lines.push(`#${feed.id} ${platformLabel(feed.platform)}: error \u2014 ${clip(result.error, 120)}`);
+            lines.push(`#${feed.id} ${platformLabel(feed.platform)}: error \u2014 ${clip(result.error, 160)}`);
           } else {
             lines.push(
-              `#${feed.id} ${platformLabel(feed.platform)}: ${result.posted} posted, ${result.fresh ?? 0} new found. newest: ${clip(result.newest?.title || "none", 60)}`
+              `#${feed.id} ${platformLabel(feed.platform)}: ${result.posted} posted, ${result.fresh ?? 0} new found` +
+                (result.skipped ? `, ${result.skipped} skipped by filters` : "") +
+                `. channel: <#${feed.channelId}> \u2022 newest: ${clip(result.newest?.title || "none", 60)}`
             );
           }
         }

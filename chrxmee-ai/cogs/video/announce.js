@@ -122,6 +122,42 @@ function buildPayload(feed, item, guild, defaults = {}, opts = {}) {
   return payload;
 }
 
+const PERMISSION_NAMES = {
+  ViewChannel: "View Channel",
+  SendMessages: "Send Messages",
+  EmbedLinks: "Embed Links",
+};
+
+/** Find the target channel and name the permissions the bot is missing. */
+async function resolveTargetChannel(client, feed) {
+  if (!feed.channelId) {
+    throw new Error("no target channel is set. use /video edit id:<feed id> channel:#channel");
+  }
+
+  const channel = await client.channels.fetch(String(feed.channelId)).catch(() => null);
+  if (!channel) {
+    throw new Error(
+      `the target channel <#${feed.channelId}> is gone or I cannot see it. set a new one with /video edit id:<feed id> channel:#channel`
+    );
+  }
+  if (!channel.isTextBased?.()) throw new Error("the target channel is not a text channel");
+
+  const me = channel.guild?.members?.me;
+  if (me && channel.permissionsFor) {
+    const needed = ["ViewChannel", "SendMessages"];
+    if (feed.useEmbed !== false) needed.push("EmbedLinks");
+    const perms = channel.permissionsFor(me);
+    const missing = needed.filter((flag) => !perms?.has(flag));
+    if (missing.length) {
+      throw new Error(
+        `I am missing ${missing.map((f) => PERMISSION_NAMES[f] || f).join(", ")} in <#${feed.channelId}>. give me those permissions, then run /video check.`
+      );
+    }
+  }
+
+  return channel;
+}
+
 async function sendAnnouncement(client, feed, item, defaults = {}, opts = {}) {
   const guild = feed.guildId ? client.guilds.cache.get(String(feed.guildId)) : null;
   const payload = buildPayload(feed, item, guild, defaults, opts);
@@ -131,8 +167,7 @@ async function sendAnnouncement(client, feed, item, defaults = {}, opts = {}) {
 
   if (feed.channelId) {
     try {
-      const channel = await client.channels.fetch(String(feed.channelId));
-      if (!channel || !channel.isTextBased?.()) throw new Error("target channel is not a text channel");
+      const channel = await resolveTargetChannel(client, feed);
       channelMessage = await channel.send(payload);
     } catch (err) {
       errors.push(`channel: ${err.message}`);
@@ -176,6 +211,7 @@ module.exports = {
   render,
   buildContext,
   buildPayload,
+  resolveTargetChannel,
   sendAnnouncement,
   sampleItem,
 };

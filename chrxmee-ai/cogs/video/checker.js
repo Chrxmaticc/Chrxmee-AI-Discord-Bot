@@ -83,6 +83,9 @@ async function checkFeed(client, feed, opts = {}) {
 
     const skipped = fresh.filter((item) => !passesFilters(feed, item));
     if (skipped.length) await store.markSeen(feed.id, skipped.map((item) => item.id)).catch(() => {});
+    if (skipped.length) {
+      console.log(`[video] feed #${feed.id} skipped ${skipped.length} video(s) by keyword/shorts filters`);
+    }
 
     const batch = fresh.filter((item) => passesFilters(feed, item)).slice(0, opts.limit || MAX_PER_CHECK);
     let posted = 0;
@@ -105,7 +108,15 @@ async function checkFeed(client, feed, opts = {}) {
       .catch(() => {});
     if (!errors.length) await store.pruneSeen(feed.id).catch(() => {});
 
-    return { ok: true, posted, fresh: fresh.length, errors, newest: slim(items[0]) };
+    return {
+      ok: true,
+      posted,
+      fresh: fresh.length,
+      skipped: skipped.length,
+      errors,
+      error: errors[0] || null,
+      newest: slim(items[0]),
+    };
   } finally {
     inFlight.delete(feed.id);
   }
