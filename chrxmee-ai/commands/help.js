@@ -34,7 +34,7 @@ const MODULES = {
   utility: {
     label: "Utility",
     emoji: "<:Developer:1525492198035161192>",
-    commands: ["help", "ping", "status", "feedback", "remind-me", "birthday", "birthday-configure", "setpersonal", "mypersonal", "forgetpersonal", "guild-settings", "auto-respond", "skill-learn", "server-persence-generate", "avatar", "search", "skip", "vote-skip"],
+    commands: ["help", "ping", "status", "feedback", "video", "remind-me", "birthday", "birthday-configure", "setpersonal", "mypersonal", "forgetpersonal", "guild-settings", "auto-respond", "skill-learn", "server-persence-generate", "avatar", "search", "skip", "vote-skip"],
     color: 0x7289da
   },
   xp: {

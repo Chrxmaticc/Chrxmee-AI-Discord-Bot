@@ -150,7 +150,7 @@ client.pool = pool;
 
 // attach the postgres pool to every DB-backed cog at boot, so slash commands
 // and events never depend on a specific ready-listener having run first.
-for (const cogName of ["economy", "gambling", "pets", "automation", "verification", "moderation"]) {
+for (const cogName of ["economy", "gambling", "pets", "automation", "verification", "moderation", "video"]) {
   try {
     const cog = require(`./cogs/${cogName}`);
     if (cog?.store?.setPool) cog.store.setPool(pool);
