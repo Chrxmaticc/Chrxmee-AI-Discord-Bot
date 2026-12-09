@@ -49,27 +49,32 @@ async function checkFeed(client, feed, opts = {}) {
       `[video] feed #${feed.id} read ${items.length} item(s), newest: ${items[0]?.title || "untitled"}`
     );
 
-    // First sync: save the videos that were already up before the feed was
-    // added. A video released after the feed was added still posts, even if
-    // the first successful check happens later (for example after an outage).
-    if (!feed.lastChecked) {
-      const cutoff = (Number(feed.createdAt) || Date.now()) + 60_000;
-      const current = items.slice(0, 300);
-      const older = current.filter((item) => {
-        const at = item.published ? new Date(item.published).getTime() : NaN;
-        return !Number.isFinite(at) || at <= cutoff;
-      });
-
-      if (older.length) await store.markSeen(feed.id, older.map((item) => item.id)).catch(() => {});
-
-      if (older.length === current.length) {
-        await store.markChecked(feed.id, { lastVideo: slim(items[0]) }).catch(() => {});
-        return { ok: true, baseline: true, posted: 0, seen: older.length, newest: slim(items[0]) };
+    // Manual force: send the newest video now, even if it is already saved.
+    if (opts.force) {
+      const item = items[0];
+      try {
+        await sendAnnouncement(client, feed, item, defaults);
+        await store.markSeen(feed.id, [item.id]).catch(() => {});
+        await store
+          .markChecked(feed.id, { lastVideo: slim(item) })
+          .catch((err) => console.error(`[video] feed #${feed.id} save failed:`, err.message));
+        console.log(`[video] feed #${feed.id} force posted: ${item.title}`);
+        return { ok: true, posted: 1, forced: true, fresh: 1, newest: slim(item) };
+      } catch (err) {
+        await store
+          .markChecked(feed.id, { lastVideo: slim(item), error: err.message })
+          .catch(() => {});
+        console.error(`[video] feed #${feed.id} force post failed:`, err.message);
+        return { ok: false, posted: 0, error: err.message, newest: slim(item) };
       }
+    }
 
-      console.log(
-        `[video] feed #${feed.id} first check found ${current.length - older.length} video(s) newer than the feed`
-      );
+    // First sync: save the older videos and post the newest one once, so a
+    // new feed shows a post right away. After this, only new videos post.
+    if (!feed.lastChecked) {
+      const older = items.slice(0, 300).slice(1);
+      if (older.length) await store.markSeen(feed.id, older.map((item) => item.id)).catch(() => {});
+      console.log(`[video] feed #${feed.id} first check saved ${older.length} older video(s), posting the newest`);
     }
 
     const candidates = items.slice(0, 120);

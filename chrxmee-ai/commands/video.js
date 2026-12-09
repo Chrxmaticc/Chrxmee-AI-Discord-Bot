@@ -327,6 +327,11 @@ module.exports = {
         .setName("check")
         .setDescription("check for new videos right now")
         .addIntegerOption((opt) => opt.setName("id").setDescription("feed id (empty = all)"))
+        .addBooleanOption((opt) =>
+          opt
+            .setName("force")
+            .setDescription("send the newest video now, even if it was already saved")
+        )
     )
     .addSubcommand((sub) =>
       sub
@@ -482,8 +487,9 @@ module.exports = {
               `${E.link} watching **${platformLabel(feed.platform)}** \u2192 ${feed.channelId ? `<#${feed.channelId}>` : "no channel"}`,
               `source: \`${clip(feed.feedUrl, 180)}\``,
               "",
-              `the first check saves the videos that are already up. after that, each new video posts here.`,
+              `the first check posts the newest video and saves the rest. after that, each new video posts here.`,
               `first check runs in about a minute (or use \`/video check id:${feed.id}\`).`,
+              `if the newest video was already saved, send it now with \`/video check id:${feed.id} force:true\`.`,
             ].join("\n")
           )
           .setFooter({ text: `feed #${feed.id} \u2022 /video preview ${feed.id} shows the exact post` });
@@ -731,6 +737,7 @@ module.exports = {
       /* ─────────────── CHECK ─────────────── */
       if (sub === "check") {
         const id = interaction.options.getInteger("id");
+        const force = interaction.options.getBoolean("force") === true && Boolean(id);
         const feeds = id
           ? [await store.get(id, guildId)].filter(Boolean)
           : (await store.list(guildId)).filter((feed) => feed.enabled);
@@ -739,9 +746,13 @@ module.exports = {
 
         const lines = [];
         for (const feed of feeds.slice(0, 6)) {
-          const result = await checkFeed(interaction.client, feed, { limit: 5 });
-          if (result.baseline) {
-            lines.push(`#${feed.id} ${platformLabel(feed.platform)}: saved ${result.seen} current videos, new ones post from now.`);
+          const result = await checkFeed(interaction.client, feed, { limit: 5, force });
+          if (result.forced) {
+            lines.push(result.posted
+              ? `#${feed.id} ${platformLabel(feed.platform)}: sent the newest video to <#${feed.channelId}> \u2014 ${clip(result.newest?.title || "untitled", 80)}`
+              : `#${feed.id} ${platformLabel(feed.platform)}: could not send \u2014 ${clip(result.error, 160)}`);
+          } else if (result.baseline) {
+            lines.push(`#${feed.id} ${platformLabel(feed.platform)}: saved ${result.seen} current videos, new ones post from now. use \`/video check id:${feed.id} force:true\` to send the newest one now.`);
           } else if (result.error) {
             lines.push(`#${feed.id} ${platformLabel(feed.platform)}: error \u2014 ${clip(result.error, 160)}`);
           } else {
@@ -864,7 +875,7 @@ module.exports = {
             {
               name: "notes",
               value: [
-                "first check only saves the videos that are already up, so old videos never spam the channel.",
+                "first check posts the newest video once and saves the older ones, so old videos never spam the channel.",
                 "the bot checks each feed on its own `interval` (5-1440 minutes).",
                 "`silent` posts without a notification; `dm` also sends the post to the owner.",
               ].join("\n"),

@@ -242,16 +242,18 @@ async function dueFeeds(limit = 25) {
 
 async function markChecked(id, info = {}) {
   requirePool();
+  await ensureTables();
   const error = info.error ? String(info.error).slice(0, 500) : null;
-  await pool.query(
+  const res = await pool.query(
     `UPDATE video_feeds SET
        last_checked = NOW(),
        last_video = COALESCE($2::jsonb, last_video),
-       last_error = $3,
-       error_count = CASE WHEN $3 IS NULL THEN 0 ELSE error_count + 1 END
+       last_error = $3::text,
+       error_count = CASE WHEN $3::text IS NULL THEN 0 ELSE error_count + 1 END
      WHERE id = $1`,
     [id, info.lastVideo ? JSON.stringify(info.lastVideo) : null, error]
   );
+  if (!res.rowCount) throw new Error(`feed #${id} was not found when saving the check`);
 }
 
 async function getSeen(feedId, ids) {
