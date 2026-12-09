@@ -16,7 +16,7 @@ const MODULES = {
   economy: {
     label: "Economy & RPG",
     emoji: "<:agreed:1525639597135237131>",
-    commands: ["merits", "duel", "dungeon", "dungeon-prestige", "mining", "farm", "gamble", "pet", "trade"],
+    commands: ["merits", "duel", "dungeon", "dungeon-prestige", "mining", "farm", "gamble", "pets", "trade"],
     color: 0x00ff00
   },
   customization: {
