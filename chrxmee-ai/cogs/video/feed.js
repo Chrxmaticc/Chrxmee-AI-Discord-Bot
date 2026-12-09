@@ -260,7 +260,11 @@ function youtubeFeed(channelId) {
 
 function youtubeFeedUrls(channelId) {
   if (!channelId || !/^UC[\w-]{22}$/.test(channelId)) return [];
-  return [`https://www.youtube.com/feeds/videos.xml?channel_id=${channelId}`];
+  // The www host sometimes returns HTTP 503 while the bare host works.
+  return [
+    `https://youtube.com/feeds/videos.xml?channel_id=${channelId}`,
+    `https://www.youtube.com/feeds/videos.xml?channel_id=${channelId}`,
+  ];
 }
 
 // YouTube serves the feed with `cache-control: max-age=900`, so a plain
@@ -311,14 +315,22 @@ async function fetchYoutubePage(feed, channelId) {
   const handle = String(feed.account || "").trim();
   const pages = [];
 
-  if (channelId) pages.push(`https://www.youtube.com/channel/${channelId}/videos`);
-  if (/^https?:\/\//i.test(handle)) pages.push(handle.replace(/\/+$/, "") + "/videos");
-  else if (handle) pages.push(`https://www.youtube.com/@${handle.replace(/^@/, "")}/videos`);
+  if (channelId) {
+    pages.push(`https://www.youtube.com/channel/${channelId}/videos`);
+    pages.push(`https://www.youtube.com/channel/${channelId}/shorts`);
+  }
+  if (/^https?:\/\//i.test(handle)) {
+    const base = handle.replace(/\/+$/, "");
+    pages.push(`${base}/videos`, `${base}/shorts`);
+  } else if (handle) {
+    const base = `https://www.youtube.com/@${handle.replace(/^@/, "")}`;
+    pages.push(`${base}/videos`, `${base}/shorts`);
+  }
 
   let lastError = null;
   for (const url of pages) {
     try {
-      const html = await fetchText(url);
+      const html = await fetchText(url, { tries: 1 });
       const items = parseYoutubePage(html);
       if (items.length) return items;
       lastError = new Error("the channel page showed no videos");
@@ -368,7 +380,7 @@ function parseYoutubePage(html) {
   const seen = new Set();
   const page = String(html || "");
 
-  const add = (id, rawTitle, block) => {
+  const add = (id, rawTitle, block, url) => {
     if (!id || seen.has(id)) return;
     seen.add(id);
     const title = stripTags(decodeJsonText(rawTitle || "")) || "untitled";
@@ -376,7 +388,7 @@ function parseYoutubePage(html) {
     items.push({
       id,
       title,
-      url: `https://www.youtube.com/watch?v=${id}`,
+      url: url || `https://www.youtube.com/watch?v=${id}`,
       published: ago ? relativeDate(ago[1]) : null,
       author: null,
       description: null,
@@ -395,6 +407,19 @@ function parseYoutubePage(html) {
       /"lockupMetadataViewModel"\s*:\s*\{\s*"title"\s*:\s*\{\s*"content"\s*:\s*"((?:[^"\\]|\\.)*)"/
     );
     add(id[1], title ? title[1] : "", block);
+  }
+
+  // shorts grid: shortsLockupViewModel cards
+  for (const block of page.split('"shortsLockupViewModel":').slice(1)) {
+    if (items.length >= 30) break;
+    const id =
+      block.match(/"entityId"\s*:\s*"shorts-shelf-item-([\w-]{11})"/) ||
+      block.match(/"reelWatchEndpoint"\s*:\s*\{\s*"videoId"\s*:\s*"([\w-]{11})"/);
+    if (!id) continue;
+    const label = block.match(/"accessibilityText"\s*:\s*"((?:[^"\\]|\\.)*)"/);
+    let title = label ? decodeJsonText(label[1]) : "";
+    title = title.replace(/,\s*[\d.,]+[KMB]?\s+views?.*$/i, "");
+    add(id[1], title, block, `https://www.youtube.com/shorts/${id[1]}`);
   }
 
   // older layout: videoRenderer cards
@@ -423,7 +448,9 @@ async function fetchYoutubeItems(feed) {
   const errors = [];
   for (const url of urls) {
     try {
-      const xml = await fetchText(url);
+      // One try per link: YouTube rate limits this endpoint with HTTP 503, and
+      // many quick retries only make the block last longer.
+      const xml = await fetchText(url, { tries: 1 });
       const items = parseFeed(xml, url);
       if (items.length) return items;
       errors.push(`${url}: the feed was empty`);
