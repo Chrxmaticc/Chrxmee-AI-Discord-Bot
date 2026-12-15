@@ -32,9 +32,12 @@ const PREFIX_OF = {
   youtube: "ytsearch",
 };
 
+// SoundCloud's own source is broken upstream: SoundCloud now serves HLS audio
+// that Lavalink's built-in source cannot read. Use soundy when the node has it,
+// then the other playable sources, and built-in SoundCloud only after those.
 const PREFERRED_SOURCES = [
-  "soundcloud", "soundy", "deezer", "applemusic", "spotify", "yandexmusic",
-  "tidal", "qobuz", "jiosaavn", "vkmusic", "bandcamp", "youtube",
+  "soundy", "deezer", "applemusic", "spotify", "yandexmusic", "tidal",
+  "qobuz", "jiosaavn", "vkmusic", "bandcamp", "soundcloud", "youtube",
 ];
 
 const SOURCE_NAMES = {
@@ -130,7 +133,7 @@ function capsFromInfo(info) {
   const plugins = Array.isArray(info.plugins)
     ? info.plugins.map((p) => String(typeof p === "string" ? p : p?.name || "").toLowerCase()).filter(Boolean)
     : [];
-  if (plugins.some((p) => p.startsWith("soundy")) && !sources.includes("soundy") && !sources.includes("soundcloud")) {
+  if (plugins.some((p) => p.startsWith("soundy")) && !sources.includes("soundy")) {
     sources.push("soundy");
   }
   return { sources, plugins, youtube: sources.includes("youtube") };
@@ -482,10 +485,15 @@ function trackError(exception, info, caps = null) {
   if (caps && !caps.youtube && text.includes("youtube")) {
     return `could not play ${label}: **YouTube is not enabled on this music server.** search by song name, or use a SoundCloud link.`;
   }
+  const soundcloudTrack = text.includes("soundcloud") || String(info?.uri || "").toLowerCase().includes("soundcloud.com") || String(info?.sourceName || "").toLowerCase().includes("soundcloud");
+  const formatProblem = text.includes("did not detect any supported formats") || text.includes("invalid status code for soundcloud stream") || text.includes("/stream/hls") || /soundcloud stream:\s*\d{3}/.test(text);
+  if (formatProblem && soundcloudTrack) {
+    return `could not play ${label}: this music server's SoundCloud source cannot read SoundCloud's current audio format. the node needs the soundy plugin to play SoundCloud. try another provider, or another upload.`;
+  }
   for (const [words, line] of [
-    [["did not detect any supported formats", "unsupported format", "no suitable format", "unknown format", "invalid audio", "audio format"], "the music server cannot read this track's audio format. try another upload, another search result, or another service."],
+    [["did not detect any supported formats", "unsupported format", "no suitable format", "unknown format", "invalid audio"], "the music server cannot read this track's audio format. try another upload, another search result, or another service."],
     [["video unavailable", "video is unavailable", "private video", "not available in your country", "age-restricted", "age restricted"], "the music service says this track is not available. try another upload or another search result."],
-    [["failed to load", "unable to load", "no audio", "no stream", "no playable"], "the music service has no playable audio for this track. try another upload or another search result."],
+    [["no playable stream", "no audio stream", "no audio streams", "no playable audio", "no stream available"], "the music service has no playable audio for this track. try another upload or another search result."],
   ]) {
     if (words.some((word) => text.includes(word))) return `could not play ${label}: ${line}`;
   }
@@ -593,6 +601,19 @@ function hookPlayer(player, guildId) {
   if (hookedPlayers.has(player)) return;
   hookedPlayers.add(player);
 
+  player.on("start", (data) => {
+    const queue = queues.get(guildId);
+    const current = queue?.[0];
+    if (!current) return;
+    const eventEncoded = String(data?.track?.encoded || "");
+    if (eventEncoded && current.encoded && eventEncoded !== current.encoded) return;
+    const info = data?.track?.info || current.info;
+    failureNoted.delete(guildId);
+    const title = info?.title || "unknown";
+    const uri = info?.uri || current.info?.uri || "";
+    send(textChannels.get(guildId), `🎵 now playing: ${uri ? `**[${title}](${uri})**` : `**${title}**`}`);
+  });
+
   player.on("end", (data) => {
     // Shoukaku v4 sends lowercase reasons: finished, loadFailed, stopped, replaced, cleanup
     const reason = String(data?.reason || "").toLowerCase();
@@ -675,8 +696,6 @@ async function playNext(player, guildId) {
 
     if (gm && gm.start !== null) await player.seekTo(gm.start).catch(() => {});
     if (gm && gm.end !== null) startEndWatcher(player, guildId);
-
-    send(channel, `🎵 now playing: **[${track.info.title}](${track.info.uri})**`);
   } catch (err) {
     console.error("[music] play failed:", err?.message || err);
     send(channel, `❌ could not play ${track?.info ? trackLabel(track.info) : "that track"}: ${playerError(err)}`);
