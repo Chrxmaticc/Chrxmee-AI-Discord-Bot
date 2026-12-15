@@ -1,0 +1,441 @@
+// commands/music.js
+// Lavalink music player through Shoukaku.
+const { SlashCommandBuilder, EmbedBuilder } = require("discord.js");
+
+const queues = new Map();        // guildId -> track[]
+const markers = new Map();       // guildId -> { start, end, loop }
+const endWatchers = new Map();   // guildId -> interval
+const textChannels = new Map();  // guildId -> last text channel used
+const hookedPlayers = new WeakSet();
+
+const COLOR = 0x7c7ce0;
+const PROVIDERS = new Set(["ytsearch", "ytmsearch", "scsearch", "dzsearch"]);
+
+// ── HELPERS ──
+function parseTime(str) {
+  if (!str) return null;
+  const parts = str.split(":").map(Number);
+  if (parts.some(isNaN)) return null;
+  if (parts.length === 2) return (parts[0] * 60 + parts[1]) * 1000;
+  if (parts.length === 3) return (parts[0] * 3600 + parts[1] * 60 + parts[2]) * 1000;
+  if (parts.length === 1) return parts[0] * 1000;
+  return null;
+}
+
+function formatTime(ms) {
+  if (!ms) return "0:00";
+  const seconds = Math.floor((ms / 1000) % 60);
+  const minutes = Math.floor((ms / (1000 * 60)) % 60);
+  const hours = Math.floor(ms / (1000 * 60 * 60));
+  if (hours > 0) return `${hours}:${minutes.toString().padStart(2, "0")}:${seconds.toString().padStart(2, "0")}`;
+  return `${minutes}:${seconds.toString().padStart(2, "0")}`;
+}
+
+function getNode(client) {
+  if (!client.shoukaku) return null;
+  try {
+    return client.shoukaku.options.nodeResolver(client.shoukaku.nodes) || null;
+  } catch {
+    return null;
+  }
+}
+
+function send(channel, content) {
+  if (channel && typeof channel.send === "function") channel.send(content).catch(() => {});
+}
+
+function clearEndWatcher(guildId) {
+  if (endWatchers.has(guildId)) {
+    clearInterval(endWatchers.get(guildId));
+    endWatchers.delete(guildId);
+  }
+}
+
+function startEndWatcher(player, guildId) {
+  clearEndWatcher(guildId);
+  const gm = markers.get(guildId);
+  if (!gm || !gm.end) return;
+
+  const interval = setInterval(async () => {
+    if (!player || !player.track) return clearEndWatcher(guildId);
+    if (player.paused) return;
+    if (player.position < gm.end - 1500) return;
+
+    clearEndWatcher(guildId);
+    if (gm.loop && gm.start !== null) {
+      try {
+        await player.seekTo(gm.start);
+      } catch (err) {
+        console.error("[music] loop seek failed:", err.message || err);
+      }
+      startEndWatcher(player, guildId);
+      return;
+    }
+
+    // end marker reached: go to the next track
+    const queue = queues.get(guildId);
+    if (queue && queue.length > 0) {
+      queue.shift();
+      if (queue.length > 0) await playNext(player, guildId);
+      else await player.stopTrack().catch(() => {});
+    } else {
+      await player.stopTrack().catch(() => {});
+    }
+  }, 1000);
+
+  endWatchers.set(guildId, interval);
+}
+
+function hookPlayer(player, guildId) {
+  if (hookedPlayers.has(player)) return;
+  hookedPlayers.add(player);
+
+  const advance = () => {
+    clearEndWatcher(guildId);
+    const queue = queues.get(guildId);
+    if (!queue || queue.length === 0) return;
+    queue.shift();
+    if (queue.length === 0) return;
+    playNext(player, guildId).catch((err) => console.error("[music] next track failed:", err.message || err));
+  };
+
+  player.on("end", (data) => {
+    // Shoukaku v4 sends lowercase reasons: finished, loadFailed, stopped, replaced, cleanup
+    if (data?.reason === "finished" || data?.reason === "loadFailed") advance();
+  });
+
+  player.on("exception", (data) => {
+    send(textChannels.get(guildId), `❌ failed to play track: ${data?.exception?.message || "unknown error"}`);
+    advance();
+  });
+}
+
+async function playNext(player, guildId) {
+  const queue = queues.get(guildId);
+  if (!queue || queue.length === 0) return;
+
+  const track = queue[0];
+  const gm = markers.get(guildId);
+  const channel = textChannels.get(guildId);
+
+  hookPlayer(player, guildId);
+
+  try {
+    await player.playTrack({ track: { encoded: track.encoded } });
+
+    if (gm && gm.start !== null) await player.seekTo(gm.start).catch(() => {});
+    if (gm && gm.end !== null) startEndWatcher(player, guildId);
+
+    send(channel, `🎵 now playing: **[${track.info.title}](${track.info.uri})**`);
+  } catch (err) {
+    console.error("[music] play failed:", err.message || err);
+    queue.shift();
+    if (queue.length > 0) await playNext(player, guildId);
+  }
+}
+
+// ── COMMAND ──
+module.exports = {
+  data: new SlashCommandBuilder()
+    .setName("music")
+    .setDescription("play music via Lavalink")
+    .addSubcommand((s) => s.setName("join").setDescription("make the bot join your voice channel"))
+    .addSubcommand((s) =>
+      s.setName("play").setDescription("play a song or playlist")
+        .addStringOption((o) => o.setName("query").setDescription("song name or URL").setRequired(true))
+        .addStringOption((o) => o.setName("provider").setDescription("where to search (ignored if URL is provided)").setRequired(false)
+          .addChoices(
+            { name: "YouTube", value: "ytsearch" },
+            { name: "YouTube Music", value: "ytmsearch" },
+            { name: "SoundCloud", value: "scsearch" },
+            { name: "Deezer", value: "dzsearch" }
+          ))
+    )
+    .addSubcommand((s) => s.setName("skip").setDescription("skip the current song"))
+    .addSubcommand((s) => s.setName("stop").setDescription("stop music and clear the queue"))
+    .addSubcommand((s) => s.setName("queue").setDescription("view the current queue"))
+    .addSubcommand((s) => s.setName("nowplaying").setDescription("see what's currently playing"))
+    .addSubcommand((s) => s.setName("pause").setDescription("pause the current song"))
+    .addSubcommand((s) => s.setName("resume").setDescription("resume the current song"))
+    .addSubcommand((s) => s.setName("leave").setDescription("make the bot leave the voice channel"))
+    .addSubcommand((s) =>
+      s.setName("volume").setDescription("change the volume")
+        .addIntegerOption((o) => o.setName("percent").setDescription("1-100").setRequired(true).setMinValue(1).setMaxValue(100))
+    )
+    .addSubcommand((s) =>
+      s.setName("filter").setDescription("apply an audio filter")
+        .addStringOption((o) => o.setName("type").setDescription("the filter to apply").setRequired(true)
+          .addChoices(
+            { name: "Bassboost", value: "bassboost" },
+            { name: "Nightcore", value: "nightcore" },
+            { name: "Vaporwave", value: "vaporwave" },
+            { name: "8D Audio", value: "8d" },
+            { name: "Karaoke", value: "karaoke" },
+            { name: "Tremolo", value: "tremolo" },
+            { name: "Vibrato", value: "vibrato" },
+            { name: "Reset", value: "reset" }
+          ))
+    )
+    .addSubcommand((s) =>
+      s.setName("player-set").setDescription("set the start marker (jump to time)")
+        .addStringOption((o) => o.setName("time").setDescription("e.g. 1:30").setRequired(true))
+    )
+    .addSubcommand((s) =>
+      s.setName("player-end").setDescription("set the end marker (stop at time)")
+        .addStringOption((o) => o.setName("time").setDescription("e.g. 2:45").setRequired(true))
+    )
+    .addSubcommand((s) => s.setName("player-loop").setDescription("toggle looping between markers"))
+    .addSubcommand((s) => s.setName("player-clear").setDescription("clear all markers")),
+
+  async execute(interaction) {
+    try {
+      await run(interaction);
+    } catch (err) {
+      console.error("[music] command failed:", err);
+      const msg = `❌ something went wrong: ${err.message || err}`;
+      if (interaction.deferred || interaction.replied) await interaction.editReply(msg).catch(() => {});
+      else await interaction.reply({ content: msg, ephemeral: true }).catch(() => {});
+    }
+  },
+};
+
+async function run(interaction) {
+  const sub = interaction.options.getSubcommand();
+  const guildId = interaction.guildId;
+  const member = interaction.member;
+  const client = interaction.client;
+  const textChannel = interaction.channel;
+
+  await interaction.deferReply();
+
+  if (!client.shoukaku) return interaction.editReply("❌ Lavalink is not initialized.");
+  const node = getNode(client);
+  if (!node) return interaction.editReply("❌ the music server is not connected yet. try again in a moment.");
+
+  let player = client.shoukaku.players.get(guildId);
+  const queue = queues.get(guildId) || [];
+  const gm = markers.get(guildId) || { start: null, end: null, loop: false };
+
+  if (textChannel) textChannels.set(guildId, textChannel);
+
+  // ── JOIN ──
+  if (sub === "join") {
+    const vc = member?.voice?.channel;
+    if (!vc) return interaction.editReply("❌ you must be in a voice channel.");
+    if (player) return interaction.editReply("❌ i'm already in a voice channel.");
+
+    try {
+      player = await client.shoukaku.joinVoiceChannel({
+        guildId,
+        channelId: vc.id,
+        shardId: interaction.guild.shardId,
+        deaf: false,
+      });
+      return interaction.editReply(`🔊 joined **${vc.name}**.`);
+    } catch (err) {
+      return interaction.editReply(`❌ failed to join: ${err.message}`);
+    }
+  }
+
+  // ── PLAY ──
+  if (sub === "play") {
+    const vc = member?.voice?.channel;
+    if (!vc) return interaction.editReply("❌ you must be in a voice channel.");
+
+    const query = interaction.options.getString("query");
+    const provider = interaction.options.getString("provider") || "ytsearch";
+
+    let searchQuery;
+    if (/^https?:\/\//i.test(query)) searchQuery = query;
+    else searchQuery = `${PROVIDERS.has(provider) ? provider : "ytsearch"}:${query}`;
+
+    await interaction.editReply("⏳ looking for the song...");
+
+    let result;
+    try {
+      result = await node.rest.resolve(searchQuery);
+    } catch (err) {
+      return interaction.editReply(`❌ could not reach the music server: ${err.message}`);
+    }
+
+    if (!result || result.loadType === "empty") return interaction.editReply("❌ no results found.");
+    if (result.loadType === "error") {
+      return interaction.editReply(`❌ could not load that: ${result.data?.message || "unknown error"}`);
+    }
+
+    let tracksToAdd = [];
+    if (result.loadType === "track") tracksToAdd = [result.data];
+    else if (result.loadType === "playlist") tracksToAdd = Array.isArray(result.data?.tracks) ? result.data.tracks : [];
+    else if (result.loadType === "search") tracksToAdd = result.data?.[0] ? [result.data[0]] : [];
+
+    tracksToAdd = tracksToAdd.filter((t) => t && t.encoded);
+    if (!tracksToAdd.length) return interaction.editReply("❌ could not load that track.");
+
+    if (!player) {
+      try {
+        player = await client.shoukaku.joinVoiceChannel({
+          guildId,
+          channelId: vc.id,
+          shardId: interaction.guild.shardId,
+          deaf: false,
+        });
+      } catch (err) {
+        player = client.shoukaku.players.get(guildId);
+        if (!player) return interaction.editReply(`❌ failed to join your voice channel: ${err.message}`);
+      }
+    }
+
+    const wasEmpty = queue.length === 0;
+    queue.push(...tracksToAdd);
+    queues.set(guildId, queue);
+
+    if (wasEmpty) await playNext(player, guildId);
+
+    const added = tracksToAdd.length > 1
+      ? `**${tracksToAdd.length}** tracks from **${result.data?.info?.name || "playlist"}**`
+      : `[${tracksToAdd[0].info.title}](${tracksToAdd[0].info.uri}) by ${tracksToAdd[0].info.author}`;
+
+    const embed = new EmbedBuilder()
+      .setColor(COLOR)
+      .setTitle("🎵 Added to Queue")
+      .setDescription(added);
+
+    return interaction.editReply({ embeds: [embed] });
+  }
+
+  // ── PLAYER MARKERS ──
+  if (sub === "player-set") {
+    const timeStr = interaction.options.getString("time");
+    const ms = parseTime(timeStr);
+    if (ms === null) return interaction.editReply("❌ invalid time format (use 1:30).");
+    gm.start = ms;
+    markers.set(guildId, gm);
+    if (player && player.track) await player.seekTo(ms).catch(() => {});
+    return interaction.editReply(`⏩ start marker set to **${formatTime(ms)}**.`);
+  }
+
+  if (sub === "player-end") {
+    const timeStr = interaction.options.getString("time");
+    const ms = parseTime(timeStr);
+    if (ms === null) return interaction.editReply("❌ invalid time format (use 1:30).");
+    gm.end = ms;
+    markers.set(guildId, gm);
+    if (player && player.track) startEndWatcher(player, guildId);
+    return interaction.editReply(`⏹️ end marker set to **${formatTime(ms)}**.`);
+  }
+
+  if (sub === "player-loop") {
+    gm.loop = !gm.loop;
+    markers.set(guildId, gm);
+    return interaction.editReply(`🔁 marker loop is now **${gm.loop ? "ON" : "OFF"}**.`);
+  }
+
+  if (sub === "player-clear") {
+    markers.delete(guildId);
+    clearEndWatcher(guildId);
+    return interaction.editReply("🧹 markers cleared.");
+  }
+
+  if (!player) return interaction.editReply("❌ i'm not in a voice channel.");
+
+  // ── FILTERS ──
+  if (sub === "filter") {
+    const filterType = interaction.options.getString("type");
+
+    if (filterType === "reset") {
+      await player.clearFilters().catch(() => player.setFilters({}));
+      return interaction.editReply({ embeds: [new EmbedBuilder().setColor(COLOR).setDescription("🎛️ Applied: **All Filters Removed**")] });
+    }
+
+    let filters = {};
+    let filterName = "";
+    if (filterType === "bassboost") {
+      filters = { equalizer: [{ band: 0, gain: 0.25 }, { band: 1, gain: 0.2 }, { band: 2, gain: 0.15 }] };
+      filterName = "**Bassboost**";
+    } else if (filterType === "nightcore") {
+      filters = { timescale: { speed: 1.2, pitch: 1.2, rate: 1.0 } };
+      filterName = "**Nightcore**";
+    } else if (filterType === "vaporwave") {
+      filters = { timescale: { speed: 0.8, pitch: 0.8, rate: 1.0 } };
+      filterName = "**Vaporwave**";
+    } else if (filterType === "8d") {
+      filters = { rotation: { rotationHz: 0.2 } };
+      filterName = "**8D Audio**";
+    } else if (filterType === "karaoke") {
+      filters = { karaoke: { level: 1.0, monoLevel: 1.0, filterBand: 220.0, filterWidth: 100.0 } };
+      filterName = "**Karaoke**";
+    } else if (filterType === "tremolo") {
+      filters = { tremolo: { frequency: 4.0, depth: 0.75 } };
+      filterName = "**Tremolo**";
+    } else if (filterType === "vibrato") {
+      filters = { vibrato: { frequency: 4.0, depth: 0.75 } };
+      filterName = "**Vibrato**";
+    }
+
+    if (!filterName) return interaction.editReply("❌ unknown filter.");
+    await player.setFilters(filters);
+    return interaction.editReply({ embeds: [new EmbedBuilder().setColor(COLOR).setDescription(`🎛️ Applied: ${filterName}`)] });
+  }
+
+  // ── BASIC CONTROLS ──
+  if (sub === "skip") {
+    if (queue.length === 0) return interaction.editReply("❌ queue is empty.");
+    clearEndWatcher(guildId);
+    queue.shift();
+    if (queue.length === 0) {
+      await player.stopTrack().catch(() => {});
+      return interaction.editReply("⏭️ skipped. the queue is empty now.");
+    }
+    await playNext(player, guildId);
+    return interaction.editReply("⏭️ skipped.");
+  }
+
+  if (sub === "stop") {
+    queues.delete(guildId);
+    markers.delete(guildId);
+    clearEndWatcher(guildId);
+    await client.shoukaku.leaveVoiceChannel(guildId).catch(() => {});
+    return interaction.editReply("⏹️ stopped and left the voice channel.");
+  }
+
+  if (sub === "queue") {
+    if (queue.length === 0) return interaction.editReply("📭 queue is empty.");
+    const list = queue.slice(0, 10).map((t, i) => `**${i + 1}.** [${t.info.title}](${t.info.uri})`).join("\n");
+    const more = queue.length > 10 ? `\n…and **${queue.length - 10}** more` : "";
+    return interaction.editReply({ embeds: [new EmbedBuilder().setColor(COLOR).setTitle("🎶 Current Queue").setDescription(list + more)] });
+  }
+
+  if (sub === "nowplaying") {
+    const current = queue[0] || (player.track ? { info: null } : null);
+    if (!current || !current.info) return interaction.editReply("❌ nothing is playing.");
+    return interaction.editReply({ embeds: [
+      new EmbedBuilder().setColor(COLOR).setTitle("🎧 Now Playing")
+        .setDescription(`[${current.info.title}](${current.info.uri})\nby **${current.info.author}**`)
+        .addFields({ name: "Length", value: formatTime(current.info.length), inline: true })
+    ]});
+  }
+
+  if (sub === "pause") {
+    await player.setPaused(true);
+    return interaction.editReply("⏸️ paused.");
+  }
+
+  if (sub === "resume") {
+    await player.setPaused(false);
+    return interaction.editReply("▶️ resumed.");
+  }
+
+  if (sub === "volume") {
+    const vol = interaction.options.getInteger("percent");
+    await player.setGlobalVolume(vol * 10);
+    return interaction.editReply(`🔊 volume set to **${vol}%**.`);
+  }
+
+  if (sub === "leave") {
+    queues.delete(guildId);
+    markers.delete(guildId);
+    clearEndWatcher(guildId);
+    await client.shoukaku.leaveVoiceChannel(guildId).catch(() => {});
+    return interaction.editReply("👋 left the voice channel.");
+  }
+}

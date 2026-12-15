@@ -120,6 +120,41 @@ client.setMaxListeners(0);
 // Register the speech event (this allows the bot to "hear")
 addSpeechEvent(client);
 
+// ==================== LAVALINK (SHOUKAKU) ====================
+// set LAVALINK_URL (host:port), LAVALINK_AUTH and LAVALINK_SECURE in the env.
+// LAVALINK_URL can also be a full http:// or https:// url.
+function lavalinkNode() {
+  let raw = String(process.env.LAVALINK_URL || "chrxmee-lavalink-j7u3.onrender.com:443").trim();
+  let secure = !/^(false|0|no)$/i.test(String(process.env.LAVALINK_SECURE ?? "true"));
+  if (/^https?:\/\//i.test(raw)) {
+    secure = /^https:/i.test(raw);
+    raw = raw.replace(/^https?:\/\//i, "");
+  }
+  return {
+    name: process.env.LAVALINK_NAME || "chrxmee-lavalink",
+    url: raw.replace(/\/+$/, ""),
+    auth: process.env.LAVALINK_AUTH || "chrxmaticc2026",
+    secure,
+  };
+}
+
+try {
+  const { Shoukaku, Connectors } = require("shoukaku");
+  const node = lavalinkNode();
+  const shoukaku = new Shoukaku(new Connectors.DiscordJS(client), [node], {
+    reconnectTries: 10,
+    reconnectInterval: 5000,
+    restTimeout: 15000,
+  });
+  client.shoukaku = shoukaku;
+  console.log(`[Lavalink] connecting to ${node.secure ? "wss" : "ws"}://${node.url} ...`);
+  shoukaku.on("ready", (name) => console.log(`[Lavalink] node ${name} is ready!`));
+  shoukaku.on("error", (name, error) => console.error(`[Lavalink] node ${name} error:`, error?.message || error));
+  shoukaku.on("disconnect", (name, count) => console.warn(`[Lavalink] node ${name} disconnected, ${count} reconnect(s) left`));
+} catch (err) {
+  console.error("[Lavalink] setup failed (run npm install):", err.message);
+}
+
 // ==================== POSTGRES POOL ====================
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,

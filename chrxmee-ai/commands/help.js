@@ -48,6 +48,12 @@ const MODULES = {
     emoji: "<:Link:1525603398341103806>",
     commands: ["j2c"],
     color: 0x00ffff
+  },
+  music: {
+    label: "Music",
+    emoji: "🎵",
+    commands: ["music"],
+    color: 0x7c7ce0
   }
 };
 
