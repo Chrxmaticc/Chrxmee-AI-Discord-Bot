@@ -8,6 +8,7 @@ const endWatchers = new Map();   // guildId -> interval
 const textChannels = new Map();  // guildId -> last text channel used
 const hookedPlayers = new WeakSet();
 const failureNoted = new Map();  // guildId -> { encoded, at }
+const pendingFallbacks = new Map(); // guildId -> Promise<boolean>
 const advanceLog = new Map();    // guildId -> { encoded, at }
 const lastVoiceClose = new Map(); // guildId -> { code, at }
 const nodeInfoCache = new WeakMap(); // node -> { info, caps, at }
@@ -282,6 +283,18 @@ function backupText(rawQuery) {
   return text;
 }
 
+// Song words for a fallback search on another source (keeps scsearch: queries too).
+function queryWords(rawQuery) {
+  const text = normalizeHosts(String(rawQuery || "").trim());
+  if (!text || isLinkQuery(text)) return "";
+  const prefix = typedPrefix(text);
+  if (prefix) {
+    if (!SEARCH_PREFIXES.has(prefix)) return "";
+    return text.slice(text.indexOf(":") + 1).trim();
+  }
+  return text;
+}
+
 function isSearchIdentifier(identifier) {
   const text = String(identifier || "");
   const idx = text.indexOf(":");
@@ -439,6 +452,10 @@ function loadError(data, identifier = "", caps = null) {
   const flat = textOf(block);
   const soundy = findSoundy(flat);
   if (soundy) return `could not load ${soundyLabel(soundy, null)}. ${soundy.why}`;
+  // soundy 1.1.1 says "No playable stream" for SoundCloud's encrypted HLS tracks.
+  if (/no playable stream found for track|no transcodings found for track|cbc-encrypted-hls|ctr-encrypted-hls/i.test(flat)) {
+    return `could not load that track. ${SOUNDY_ERRORS.SOUNDCLOUD_DRM}`;
+  }
   const exception = block.exception && typeof block.exception === "object" ? block.exception : {};
   const bits = [block.message, block.cause, exception.message, exception.cause].map((v) => String(v || ""));
   const stack = deepCause(block);
@@ -486,6 +503,10 @@ function trackError(exception, info, caps = null) {
     return `could not play ${label}: **YouTube is not enabled on this music server.** search by song name, or use a SoundCloud link.`;
   }
   const soundcloudTrack = text.includes("soundcloud") || String(info?.uri || "").toLowerCase().includes("soundcloud.com") || String(info?.sourceName || "").toLowerCase().includes("soundcloud");
+  const drmProblem = /no playable stream found for track|no transcodings found for track|cbc-encrypted-hls|ctr-encrypted-hls/.test(text);
+  if (drmProblem && soundcloudTrack) {
+    return `could not play ${label}. ${SOUNDY_ERRORS.SOUNDCLOUD_DRM}`;
+  }
   const formatProblem = text.includes("did not detect any supported formats") || text.includes("invalid status code for soundcloud stream") || text.includes("/stream/hls") || /soundcloud stream:\s*\d{3}/.test(text);
   if (formatProblem && soundcloudTrack) {
     return `could not play ${label}: this music server's SoundCloud source cannot read SoundCloud's current audio format. the node needs the soundy plugin to play SoundCloud. try another provider, or another upload.`;
@@ -513,6 +534,74 @@ function playerError(err) {
   if (status === 404) return "the music server lost this player. try again.";
   if (text) return `the music server refused that: ${text.slice(0, 140)}`;
   return `the music server answered ${status || "an error"} for that player update.`;
+}
+
+// ── OTHER SOURCES (when a search result cannot be played here) ──
+function firstTrackFromResult(result, identifier) {
+  const type = String(result?.loadType || "").toLowerCase();
+  if (type === "track") return result.data && result.data.encoded ? result.data : null;
+  if (type === "search" || (type === "playlist" && isSearchIdentifier(identifier))) {
+    const list = type === "search"
+      ? (Array.isArray(result.data) ? result.data : [])
+      : (Array.isArray(result.data?.tracks) ? result.data.tracks : []);
+    return list.find((t) => t && t.encoded) || null;
+  }
+  return null;
+}
+
+function isRetryableTrackError(exception) {
+  const block = exception && typeof exception === "object" ? exception : { message: String(exception || "") };
+  const flat = textOf(block);
+  if (findSoundy(flat)) return true;
+  const text = flat.toLowerCase();
+  return [
+    "no playable stream found for track",
+    "no transcodings found for track",
+    "cbc-encrypted-hls",
+    "ctr-encrypted-hls",
+    "did not detect any supported formats",
+    "invalid status code for soundcloud stream",
+    "no playable stream",
+    "unsupported format",
+    "no suitable format",
+  ].some((word) => text.includes(word));
+}
+
+function fallbackCandidates(caps, tried) {
+  if (!caps) return [];
+  const seen = new Set((tried || []).map((p) => String(p).toLowerCase()));
+  const out = [];
+  for (const name of PREFERRED_SOURCES) {
+    if (!caps.sources.includes(name)) continue;
+    const prefix = PREFIX_OF[name];
+    if (!prefix || seen.has(prefix)) continue;
+    seen.add(prefix);
+    out.push({ source: name === "soundy" ? "soundcloud" : name, prefix });
+  }
+  return out;
+}
+
+async function tryFallbackSources(player, guildId, entry, words, tried, candidates) {
+  for (const candidate of candidates) {
+    try {
+      const identifier = `${candidate.prefix}:${words}`;
+      const result = await player.node.rest.resolve(identifier);
+      const next = firstTrackFromResult(result, identifier);
+      if (!next) continue;
+      const queue = queues.get(guildId);
+      if (!queue || queue[0] !== entry) return false;
+      next.__music = { words, tried: [...tried, candidate.prefix] };
+      queue[0] = next;
+      failureNoted.delete(guildId);
+      console.log(`[music] switching to ${candidate.source} for "${words}" after an unplayable track`);
+      await playNext(player, guildId);
+      return true;
+    } catch (err) {
+      console.warn(`[music] fallback to ${candidate.source} failed:`, err?.message || err);
+    }
+  }
+  send(textChannels.get(guildId), `❌ no playable copy of **${safe(words, 60)}** found on ${candidates.map((c) => sourceName(c.source)).join(", ")}.`);
+  return false;
 }
 
 function getNode(client) {
@@ -626,6 +715,25 @@ function hookPlayer(player, guildId) {
       // An end event for a track that already left the front: do not skip the new one.
       return;
     }
+    if (reason === "loadfailed" && pendingFallbacks.has(guildId)) {
+      // A switch to another source is still in flight: wait for it before moving on.
+      const pending = pendingFallbacks.get(guildId);
+      pendingFallbacks.delete(guildId);
+      pending
+        .then((handled) => {
+          if (handled) return;
+          const q = queues.get(guildId);
+          if (!q || q[0] !== current) return;
+          failureNoted.delete(guildId);
+          advanceQueue(player, guildId, encoded);
+        })
+        .catch((err) => {
+          console.error("[music] fallback failed:", err?.message || err);
+          const q = queues.get(guildId);
+          if (q && q[0] === current) advanceQueue(player, guildId, encoded);
+        });
+      return;
+    }
     if (reason === "loadfailed") {
       const noted = failureNoted.get(guildId);
       if (!noted || noted.encoded !== encoded || Date.now() - noted.at > FAILURE_NOTE_TTL_MS) {
@@ -650,8 +758,31 @@ function hookPlayer(player, guildId) {
     }
     const encoded = String(entry.encoded || eventEncoded || player.track || "");
     const info = data?.track?.info || entry.info;
+    const exception = data?.exception;
+    const caps = cachedCaps(player.node);
+    const why = trackError(exception, info, caps);
     failureNoted.set(guildId, { encoded, at: Date.now() });
-    send(textChannels.get(guildId), `❌ ${trackError(data?.exception, info, cachedCaps(player.node))}`);
+
+    const meta = entry.__music;
+    const candidates = meta && isRetryableTrackError(exception) ? fallbackCandidates(caps, meta.tried) : [];
+    if (candidates.length) {
+      send(textChannels.get(guildId), `❌ ${why} trying **${sourceName(candidates[0].source)}** instead...`);
+      const pending = tryFallbackSources(player, guildId, entry, meta.words, meta.tried || [], candidates).catch((err) => {
+        console.error("[music] fallback failed:", err?.message || err);
+        return false;
+      });
+      pendingFallbacks.set(guildId, pending);
+      pending.then((handled) => {
+        if (pendingFallbacks.get(guildId) === pending) pendingFallbacks.delete(guildId);
+        if (!handled) {
+          const q = queues.get(guildId);
+          if (q && q[0] === entry) scheduleFallbackAdvance(player, guildId, entry, encoded);
+        }
+      });
+      return;
+    }
+
+    send(textChannels.get(guildId), `❌ ${why}`);
     // The node normally sends TrackEndEvent(loadFailed) right after this. If it
     // does not, move on so the queue cannot stall.
     scheduleFallbackAdvance(player, guildId, entry, encoded);
@@ -886,6 +1017,22 @@ async function run(interaction) {
 
     tracksToAdd = tracksToAdd.filter((t) => t && t.encoded);
     if (!tracksToAdd.length) return interaction.editReply("❌ could not load that track. the search returned no playable results.");
+
+    // Remember where this track came from, so an unplayable one can be looked
+    // up on another source the node has (Deezer, Spotify, ...).
+    let musicMeta = null;
+    if (tracksToAdd.length === 1) {
+      if (isSearchIdentifier(resolved.identifier)) {
+        const words = queryWords(query);
+        const prefix = resolved.identifier.slice(0, resolved.identifier.indexOf(":")).toLowerCase();
+        if (words) musicMeta = { words, tried: [prefix] };
+      } else if (type === "track" && /soundcloud\.com/i.test(prepared.identifier)) {
+        const info = tracksToAdd[0].info || {};
+        const words = `${info.title || ""} ${info.author || ""}`.trim();
+        if (words) musicMeta = { words, tried: ["scsearch"] };
+      }
+    }
+    if (musicMeta) tracksToAdd[0].__music = musicMeta;
 
     if (!player) {
       try {
