@@ -24,7 +24,7 @@ const okBox = (m) => new ContainerBuilder().setAccentColor(0x57f287)
   .addTextDisplayComponents(new TextDisplayBuilder().setContent(`${E.success} ${m}`));
 
 const runningJobs = new Set();
-const snapshots = new Map(); // guildId -> Map<userId, previousNick | null>
+const snapKey = (guildId) => `nick_snapshot_${guildId}`;
 
 function wildcardToRegex(pattern) {
   const escaped = String(pattern).replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
@@ -73,7 +73,7 @@ async function bulkChange(guild, targets, changeFn, progressCb) {
 
 async function runBulkJob(interaction, userId, guildId, guild, targets, changeFn, snap, headerText) {
   runningJobs.add(guildId);
-  snapshots.set(guildId, snap);
+  interaction.client.memory?.set(snapKey(guildId), Object.fromEntries(snap));
 
   const total = targets.length;
   const est = Math.ceil((total / 5) * 10 / 60);
@@ -327,7 +327,8 @@ module.exports = {
 
     /* ── undo ── */
     if (sub === 'undo') {
-      const snap = snapshots.get(guildId);
+      const snapObj = interaction.client.memory?.get(snapKey(guildId));
+      const snap = snapObj ? new Map(Object.entries(snapObj)) : null;
       if (!snap || !snap.size) {
         return interaction.editReply({ components: [errBox('no snapshot to undo. run a bulk nick command first.')], flags: V2_E });
       }
@@ -345,7 +346,7 @@ module.exports = {
       }
 
       if (!targets.length) {
-        snapshots.delete(guildId);
+        interaction.client.memory?.delete(snapKey(guildId));
         return interaction.editReply({ components: [okBox('nothing to restore.')], flags: V2_E });
       }
 
@@ -378,7 +379,7 @@ module.exports = {
         if (i % 5 === 0) await new Promise(r => setTimeout(r, 10000));
       }
       runningJobs.delete(guildId);
-      snapshots.delete(guildId);
+      interaction.client.memory?.delete(snapKey(guildId));
       return interaction.editReply({
         components: [okBox(`undo complete — **${ok2}** restored · ${failed} failed`)],
         flags: V2_E,

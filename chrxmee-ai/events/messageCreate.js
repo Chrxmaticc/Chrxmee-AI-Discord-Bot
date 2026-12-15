@@ -1110,7 +1110,7 @@ You HAVE seen the image. Never say "i can't see images" — you did. Just react 
         if (mode === 'ping' || mode === 'commands') {
           let isInSession = false;
           for (const [id, data] of client.memory.entries()) {
-            if (data.inChat && data.chatChannelId === channelId && (data.chatMode === "group" || id === userId)) {
+            if (data?.inChat && data.chatChannelId === channelId && (data.chatMode === "group" || id === userId)) {
               isInSession = true; break;
             }
           }
@@ -1237,7 +1237,7 @@ You HAVE seen the image. Never say "i can't see images" — you did. Just react 
     let userData = null;
 
     for (const [id, data] of client.memory.entries()) {
-      if (data.inChat && data.chatChannelId === channelId) {
+      if (data?.inChat && data.chatChannelId === channelId) {
         if (data.chatMode === "group" || id === userId) {
           activeSessionUser = id;
           userData = data;

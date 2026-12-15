@@ -19,9 +19,9 @@ const E = {
   threads: "<:Threads:1531902029113327678>",
 };
 
-// ─── maintenance state (in-memory; swap for a db if you want restart-safe) ───
-// { [guildId]: { [channelId]: { allow: "bitfield", deny: "bitfield" } | null } }
-const MAINT_STATE = new Map();
+// ─── maintenance state (saved in Postgres through client.memory) ───
+// channel_maint_<guildId> -> { [channelId]: { allow: "bitfield", deny: "bitfield" } | null }
+const maintKey = (guildId) => `channel_maint_${guildId}`;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /** Which perms to force-deny on @everyone for each channel type during maintenance */
@@ -220,6 +220,7 @@ module.exports = {
     }
 
     const sub = interaction.options.getSubcommand();
+    const client = interaction.client;
     const guild = interaction.guild;
     const member = interaction.member;
 
@@ -351,7 +352,7 @@ module.exports = {
 
         // ── ON ──
         if (stateVal === "on") {
-          if (MAINT_STATE.has(guild.id)) {
+          if (client.memory?.has(maintKey(guild.id))) {
             return sendEmbed(`${E.error} already on`, `${E.angry} maintenance is already running. use \`off\` first.`, 0xff0000);
           }
 
@@ -380,7 +381,7 @@ module.exports = {
             }
           }
 
-          MAINT_STATE.set(guild.id, saved);
+          client.memory?.set(maintKey(guild.id), saved);
           return sendEmbed(
             `${E.lock} maintenance on`,
             `${E.success} hid + locked **${done}** channels from @everyone.` +
@@ -389,7 +390,7 @@ module.exports = {
         }
 
         // ── OFF ──
-        const saved = MAINT_STATE.get(guild.id);
+        const saved = client.memory?.get(maintKey(guild.id));
         if (!saved) {
           return sendEmbed(`${E.error} not on`, `${E.angry} maintenance isn't running right now.`, 0xff0000);
         }
@@ -425,7 +426,7 @@ module.exports = {
           }
         }
 
-        MAINT_STATE.delete(guild.id);
+        client.memory?.delete(maintKey(guild.id));
         return sendEmbed(
           `${E.unlock} maintenance off`,
           `${E.success} restored **${done}** channels.` +

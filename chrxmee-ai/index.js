@@ -183,6 +183,18 @@ setInterval(async () => {
 
 client.pool = pool;
 
+// Everything that used to live only in client.memory now saves to Postgres.
+const { PersistentMap } = require("./utils/state");
+client.memory = new PersistentMap(pool, {
+  // active trade and dungeon party sessions hold collectors and timers,
+  // so they stay in memory
+  ignore: (key) => key.startsWith("trade_") || key.startsWith("party_"),
+});
+const stateReady = client.memory
+  .init()
+  .then(() => console.log("✅ bot_state ready"))
+  .catch((err) => console.error("[state] init failed:", err.message));
+
 // attach the postgres pool to every DB-backed cog at boot, so slash commands
 // and events never depend on a specific ready-listener having run first.
 for (const cogName of ["economy", "gambling", "pets", "automation", "verification", "moderation", "video"]) {
@@ -285,6 +297,8 @@ client.once("ready", async () => {
   try {
     console.log(`Logged in as ${client.user.tag}`);
     console.log(`Chrxmee AI ready as ${client.user.tag}`);
+
+    await stateReady;
 
     // PFP ROTATION — set immediately on boot, 60-second window
     await rotateAvatar(client);
@@ -909,6 +923,17 @@ await pgClient.query(`
   )
 `);
 console.log("✅ ticket_channels table ready");
+
+await pgClient.query(`
+  CREATE TABLE IF NOT EXISTS feedback (
+    id SERIAL PRIMARY KEY,
+    user_id BIGINT NOT NULL,
+    guild_id BIGINT,
+    message TEXT NOT NULL,
+    created_at TIMESTAMP DEFAULT NOW()
+  )
+`);
+console.log("✅ feedback table ready");
 
         await pgClient.query(`CREATE TABLE IF NOT EXISTS user_fonts (user_id BIGINT PRIMARY KEY, style TEXT DEFAULT 'normal')`);
 console.log("user_fonts table ready");

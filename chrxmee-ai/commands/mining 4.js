@@ -86,23 +86,33 @@ const SKILLS = {
 };
 
 // ── MARKET (6hr rotation) ──────────────────────────────────────────────────
+// Saved in Postgres through client.memory so prices survive restarts.
+const MARKET_KEY = 'mining_market';
 let marketPrices = {};
 let lastMarketReset = 0;
 
-function refreshMarket() {
+function refreshMarket(client) {
+  let state = client?.memory?.get(MARKET_KEY);
+  if (!state || typeof state !== 'object') state = { prices: {}, lastReset: 0 };
   const now = Date.now();
-  if (now - lastMarketReset < 6 * 3600000) return;
-  lastMarketReset = now;
-  marketPrices = {};
+  if (now - (state.lastReset || 0) < 6 * 3600000) {
+    marketPrices = state.prices || {};
+    lastMarketReset = state.lastReset || 0;
+    return;
+  }
+  const prices = {};
   for (const ore of ORES) {
     const mult = 0.5 + Math.random() * 1.5; // 0.5x to 2x
-    marketPrices[ore.id] = Math.round(mult * 100) / 100;
+    prices[ore.id] = Math.round(mult * 100) / 100;
   }
+  marketPrices = prices;
+  lastMarketReset = now;
+  client?.memory?.set(MARKET_KEY, { prices, lastReset: now });
   console.log('[Mining] Market prices refreshed!');
 }
 
-function getMarketMultiplier(oreId, skills) {
-  refreshMarket();
+function getMarketMultiplier(oreId, skills, client) {
+  refreshMarket(client);
   let mult = marketPrices[oreId] || 1.0;
   if (skills.includes('fortune')) mult += 0.10;
   if (skills.includes('merchant_eye')) mult *= 1.20;
@@ -362,7 +372,7 @@ module.exports = {
 
     // ── SELL ──────────────────────────────────────────────
     if (sub === 'sell') {
-      refreshMarket();
+      refreshMarket(client);
       if (Object.keys(data.inventory).length === 0) return interaction.editReply('📦 Nothing to sell!');
       let total = 0;
       const lines = [];
@@ -370,7 +380,7 @@ module.exports = {
         const ore = ORES.find(o => o.id === id);
         const bar = SMELT_RECIPES.find(r => r.output === id);
         const baseVal = ore?.baseValue || bar?.value || 0;
-        const mult = getMarketMultiplier(id, data.skills);
+        const mult = getMarketMultiplier(id, data.skills, client);
         const earned = Math.floor(baseVal * qty * mult);
         total += earned;
         const name = ore?.name || bar?.name || id;
@@ -464,10 +474,10 @@ module.exports = {
 
     // ── MARKET ────────────────────────────────────────────
     if (sub === 'market') {
-      refreshMarket();
+      refreshMarket(client);
       const nextReset = new Date(lastMarketReset + 6*3600000);
       const lines = ORES.map(o => {
-        const mult = getMarketMultiplier(o.id, data.skills);
+        const mult = getMarketMultiplier(o.id, data.skills, client);
         const currentVal = Math.floor(o.baseValue * mult);
         const trend = mult >= 1.5 ? '📈' : mult <= 0.7 ? '📉' : '➡️';
         return `${trend} ${o.name} — **${currentVal}c** (${mult.toFixed(2)}x)`;
@@ -552,13 +562,13 @@ module.exports = {
             await mineMsg.edit({ embeds: [new EmbedBuilder().setColor('#8B4513').setTitle('🚪 Surfaced').setDescription('You came up with nothing!')], components: [] }).catch(() => {});
             return;
           }
-          refreshMarket();
+          refreshMarket(client);
           let total = 0;
           const lines = [];
           for (const [id, qty] of Object.entries(data.currentHaul)) {
             const ore = ORES.find(o => o.id === id);
             if (!ore) continue;
-            const mult = getMarketMultiplier(id, data.skills);
+            const mult = getMarketMultiplier(id, data.skills, client);
             const earned = Math.floor(ore.baseValue * qty * mult);
             total += earned;
             data.inventory[id] = (data.inventory[id] || 0) + qty;

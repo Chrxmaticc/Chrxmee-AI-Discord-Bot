@@ -33,6 +33,19 @@ module.exports = {
     const feedback = interaction.options.getString("message");
     const ownerId = process.env.OWNER_ID;
 
+    // Save it first so feedback is never lost if the owner DM fails.
+    const pool = interaction.client?.pool;
+    if (pool) {
+      try {
+        await pool.query(
+          `INSERT INTO feedback (user_id, guild_id, message) VALUES ($1, $2, $3)`,
+          [interaction.user.id, interaction.guildId || null, feedback]
+        );
+      } catch (err) {
+        console.error("feedback save error:", err.message);
+      }
+    }
+
     if (!ownerId) {
       const errEmbed = new EmbedBuilder()
         .setColor(0xff0000)
