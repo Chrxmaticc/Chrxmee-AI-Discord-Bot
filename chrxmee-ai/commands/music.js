@@ -1,8 +1,20 @@
 // commands/music.js
 // Lavalink music player through Shoukaku.
-const { SlashCommandBuilder, EmbedBuilder, escapeMarkdown } = require("discord.js");
+const {
+  SlashCommandBuilder,
+  EmbedBuilder,
+  escapeMarkdown,
+  PermissionFlagsBits,
+  ActionRowBuilder,
+  ButtonBuilder,
+  ButtonStyle,
+  ChannelType,
+} = require("discord.js");
 
 const queues = new Map();        // guildId -> track[]
+const history = new Map();       // guildId -> previous tracks
+const repeatModes = new Map();   // guildId -> off | track | queue
+const volumes = new Map();       // guildId -> 1-100
 const markers = new Map();       // guildId -> { start, end, loop }
 const endWatchers = new Map();   // guildId -> interval
 const textChannels = new Map();  // guildId -> last text channel used
@@ -12,8 +24,47 @@ const pendingFallbacks = new Map(); // guildId -> Promise<boolean>
 const advanceLog = new Map();    // guildId -> { encoded, at }
 const lastVoiceClose = new Map(); // guildId -> { code, at }
 const nodeInfoCache = new WeakMap(); // node -> { info, caps, at }
+const settingsCache = new Map(); // guildId -> music_settings row
+const schemaReady = new WeakMap(); // pool -> Promise
+let botClient = null;
 
 const COLOR = 0x7c7ce0;
+const HISTORY_LIMIT = 50;
+const REPEAT_MODES = ["off", "track", "queue"];
+
+// custom emojis
+const E = {
+  success: "<:Verified_Icon:1527194184841167010>",
+  error: "<:no:1530373946795364362>",
+  warn: "<:lowwarning:1559014951975395351>",
+  agree: "<:agreed:1525639597135237131>",
+  ai: "<:Chrxmaticc_AI:1480094799292928132>",
+  voice: "<:voice:1485005132621152358>",
+  queue: "<:inbox:1559008785702457445>",
+  shuffle: "<:Adaption_Wheel:1526537780229046342>",
+  repeat: "<a:emoji_52:1544845538329895032>",
+  loading: "<a:emoji_52:1544845538329895032>",
+  skip: "<:Reply_Continued:1531902914824638584>",
+  prev: "<:History:1550901727547498579>",
+  stop: "<:sad_trashcan:1559006806825504779>",
+  filter: "<:Filter:1560402991985729662>",
+  settings: "<:Settings:1525601248278216725>",
+  on: "<:on:1545571641684135946>",
+  off: "<:off:1545571608897265726>",
+  pause: "<:off:1545571608897265726>",
+  resume: "<:on:1545571641684135946>",
+  timer: "<:Timer:1559004828733018203>",
+  search: "<:Compass_Discover_Icon:1526542192494248067>",
+  dj: "<:Holographic_owner_crown:1527401510487461969>",
+  link: "<:Link:1525603398341103806>",
+  pencil: "<:Pencil:1530377899251601408>",
+};
+
+const CONTROL_SUBS = new Set([
+  "skip", "stop", "pause", "resume", "volume", "filter",
+  "player-set", "player-end", "player-loop", "player-clear",
+  "repeat", "shuffle", "previous", "jump", "remove", "move", "seek", "clear", "leave",
+]);
 
 // Search prefix per Lavalink/LavaSrc source (same idea as chrm's PREFIX_OF).
 // YouTube is only at the end of the preferred list: a node without YouTube
@@ -199,7 +250,7 @@ function unavailableMessage(prefix, caps) {
   if (best && best.prefix !== prefix) {
     hint = ` leave **provider** empty to use ${sourceName(best.source)} instead, or search by song name.`;
   }
-  return `❌ **${name} is not enabled on this music server.** sources here: ${available}.${hint}`;
+  return `${E.error} **${name} is not enabled on this music server.** sources here: ${available}.${hint}`;
 }
 
 function normalizeHosts(text) {
@@ -234,8 +285,8 @@ function typedPrefix(text) {
 
 function prepareQuery(rawQuery, provider, caps) {
   const text = normalizeHosts(String(rawQuery || "").trim());
-  if (!text) return { error: "❌ give me a song name or a link." };
-  const youtubeBlocked = "❌ **YouTube is not enabled on this music server.** search by song name (SoundCloud is used by default), or paste a SoundCloud link.";
+  if (!text) return { error: `${E.error} give me a song name or a link.` };
+  const youtubeBlocked = `${E.error} **YouTube is not enabled on this music server.** search by song name (SoundCloud is used by default), or paste a SoundCloud link.`;
 
   if (isYoutubeLink(text)) {
     if (caps && !caps.youtube) return { error: youtubeBlocked };
@@ -267,7 +318,7 @@ function prepareQuery(rawQuery, provider, caps) {
   const best = pickSearchSource(caps);
   if (!best) {
     const list = caps.sources.length ? caps.sources.join(", ") : "none";
-    return { error: `❌ this music server has no search source the bot knows (it reports: ${list}). paste a direct link, or add SoundCloud to the node.` };
+    return { error: `${E.error} this music server has no search source the bot knows (it reports: ${list}). paste a direct link, or add SoundCloud to the node.` };
   }
   return { identifier: `${best.prefix}:${text}` };
 }
@@ -536,6 +587,495 @@ function playerError(err) {
   return `the music server answered ${status || "an error"} for that player update.`;
 }
 
+// ── SETTINGS & DJ MODE ──
+function defaultMusicSettings() {
+  return {
+    dj_enabled: false,
+    dj_role_id: null,
+    panel_channel_id: null,
+    panel_message_id: null,
+  };
+}
+
+async function ensureMusicSchema(client) {
+  const pool = client?.pool;
+  if (!pool || typeof pool.query !== "function") return;
+  let ready = schemaReady.get(pool);
+  if (!ready) {
+    ready = pool.query(`
+      CREATE TABLE IF NOT EXISTS music_settings (
+        guild_id TEXT PRIMARY KEY,
+        dj_enabled BOOLEAN DEFAULT FALSE,
+        dj_role_id TEXT,
+        panel_channel_id TEXT,
+        panel_message_id TEXT,
+        updated_at TIMESTAMP DEFAULT NOW()
+      )
+    `).catch((err) => {
+      console.warn("[music] could not create music_settings table:", err?.message || err);
+      schemaReady.delete(pool);
+    });
+    schemaReady.set(pool, ready);
+  }
+  await ready;
+}
+
+async function loadSettings(client, guildId) {
+  const key = String(guildId);
+  if (settingsCache.has(key)) return settingsCache.get(key);
+  let settings = defaultMusicSettings();
+  const pool = client?.pool;
+  if (pool && typeof pool.query === "function") {
+    try {
+      await ensureMusicSchema(client);
+      const res = await pool.query(
+        `SELECT dj_enabled, dj_role_id, panel_channel_id, panel_message_id FROM music_settings WHERE guild_id = $1`,
+        [key]
+      );
+      const row = res?.rows?.[0];
+      if (row) {
+        settings = {
+          dj_enabled: Boolean(row.dj_enabled),
+          dj_role_id: row.dj_role_id ? String(row.dj_role_id) : null,
+          panel_channel_id: row.panel_channel_id ? String(row.panel_channel_id) : null,
+          panel_message_id: row.panel_message_id ? String(row.panel_message_id) : null,
+        };
+      }
+    } catch (err) {
+      console.warn("[music] could not load settings:", err?.message || err);
+    }
+  }
+  settingsCache.set(key, settings);
+  return settings;
+}
+
+async function saveSettings(client, guildId, settings) {
+  const key = String(guildId);
+  settingsCache.set(key, settings);
+  const pool = client?.pool;
+  if (!pool || typeof pool.query !== "function") return;
+  try {
+    await ensureMusicSchema(client);
+    await pool.query(
+      `INSERT INTO music_settings (guild_id, dj_enabled, dj_role_id, panel_channel_id, panel_message_id)
+       VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT (guild_id) DO UPDATE SET
+         dj_enabled = EXCLUDED.dj_enabled,
+         dj_role_id = EXCLUDED.dj_role_id,
+         panel_channel_id = EXCLUDED.panel_channel_id,
+         panel_message_id = EXCLUDED.panel_message_id,
+         updated_at = NOW()`,
+      [
+        key,
+        Boolean(settings.dj_enabled),
+        settings.dj_role_id || null,
+        settings.panel_channel_id || null,
+        settings.panel_message_id || null,
+      ]
+    );
+  } catch (err) {
+    console.warn("[music] could not save settings:", err?.message || err);
+  }
+}
+
+function canControl(member, settings) {
+  if (!settings?.dj_enabled) return true;
+  if (!member) return false;
+  if (member.permissions?.has?.(PermissionFlagsBits.Administrator)) return true;
+  const roleId = settings.dj_role_id;
+  if (!roleId) return false;
+  if (member.roles?.cache?.has?.(roleId)) return true;
+  if (Array.isArray(member.roles) && member.roles.includes(roleId)) return true;
+  return false;
+}
+
+function controlDeniedText(settings) {
+  const who = settings?.dj_role_id ? `members with <@&${settings.dj_role_id}>` : "server admins";
+  return `${E.error} **DJ mode is on.** only ${who} can control the music.`;
+}
+
+// ── QUEUE & PANEL HELPERS ──
+function repeatMode(guildId) {
+  return repeatModes.get(guildId) || "off";
+}
+
+function repeatText(mode = "off") {
+  if (mode === "track") return `${E.on} current song`;
+  if (mode === "queue") return `${E.on} whole queue`;
+  return `${E.off} off`;
+}
+
+function pushHistory(guildId, track) {
+  if (!track) return;
+  const list = history.get(guildId) || [];
+  list.push(track);
+  if (list.length > HISTORY_LIMIT) list.shift();
+  history.set(guildId, list);
+}
+
+function shuffleArray(list) {
+  for (let i = list.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [list[i], list[j]] = [list[j], list[i]];
+  }
+  return list;
+}
+
+function trackLink(info) {
+  const title = safe(info?.title || "unknown", 80);
+  const uri = String(info?.uri || "");
+  return /^https?:\/\//i.test(uri) ? `[${title}](${uri})` : `**${title}**`;
+}
+
+function noticeEmbed(description, color = COLOR) {
+  return new EmbedBuilder().setColor(color).setDescription(description);
+}
+
+function errorNotice(description) {
+  return noticeEmbed(description, 0xff0000);
+}
+
+function buildQueueEmbed(guildId) {
+  const queue = queues.get(guildId) || [];
+  const mode = repeatMode(guildId);
+  const vol = volumes.get(guildId) ?? 100;
+  const embed = new EmbedBuilder().setColor(COLOR).setTitle(`${E.queue} Current Queue`);
+  if (queue.length === 0) {
+    return embed.setDescription(`${E.error} queue is empty.`);
+  }
+  const list = queue.slice(0, 10).map((t, i) => {
+    const label = i === 0 ? `${E.voice} **playing:**` : `**${i + 1}.**`;
+    const author = t.info?.author ? ` — **${safe(t.info.author, 40)}**` : "";
+    return `${label} ${trackLink(t.info)}${author}`;
+  }).join("\n");
+  const more = queue.length > 10 ? `\n…and **${queue.length - 10}** more` : "";
+  return embed
+    .setDescription(list + more)
+    .addFields(
+      { name: "Repeat", value: repeatText(mode), inline: true },
+      { name: "Volume", value: `${E.voice} ${vol}%`, inline: true },
+      { name: "DJ mode", value: settingsCache.get(guildId)?.dj_enabled ? `${E.dj} on` : `${E.off} off`, inline: true }
+    )
+    .setFooter({ text: "1 = now playing · use /music jump, remove or move with these numbers" });
+}
+
+function emojiForButton(custom) {
+  const match = /^<(a?):([A-Za-z0-9_]+):(\d+)>$/.exec(String(custom || ""));
+  if (!match) return null;
+  return { id: match[3], name: match[2], animated: match[1] === "a" };
+}
+
+function withEmoji(button, custom) {
+  const emoji = emojiForButton(custom);
+  return emoji ? button.setEmoji(emoji) : button;
+}
+
+function buildPanelEmbed(client, guildId, heading) {
+  const queue = queues.get(guildId) || [];
+  const current = queue[0];
+  const player = client?.shoukaku?.players?.get(guildId);
+  const mode = repeatMode(guildId);
+  const vol = volumes.get(guildId) ?? 100;
+  const settings = settingsCache.get(guildId) || defaultMusicSettings();
+  const embed = new EmbedBuilder()
+    .setColor(COLOR)
+    .setTitle(heading || `${E.dj} DJ Control Panel`)
+    .setFooter({ text: `${E.ai} Chrxmaticc AI · DJ mode: ${settings.dj_enabled ? "on" : "off"}` });
+  if (!current?.info) {
+    return embed
+      .setDescription(`${E.voice} nothing is playing right now.\nuse \`/music play\` to add a song.`)
+      .addFields(
+        { name: "Repeat", value: repeatText(mode), inline: true },
+        { name: "Volume", value: `${E.voice} ${vol}%`, inline: true }
+      );
+  }
+  const paused = Boolean(player?.paused);
+  const length = current.info.length ? formatTime(current.info.length) : "unknown";
+  const upcoming = queue.length - 1;
+  return embed
+    .setDescription(`${E.voice} ${trackLink(current.info)}\nby **${safe(current.info.author || "unknown", 60)}**`)
+    .addFields(
+      { name: "State", value: paused ? `${E.off} paused` : `${E.on} playing`, inline: true },
+      { name: "Length", value: `${E.timer} ${length}`, inline: true },
+      { name: "Volume", value: `${E.voice} ${vol}%`, inline: true },
+      { name: "Repeat", value: repeatText(mode), inline: true },
+      { name: "Up next", value: `${E.queue} ${upcoming} song${upcoming === 1 ? "" : "s"}`, inline: true }
+    );
+}
+
+function buildPanelRows(client, guildId) {
+  const player = client?.shoukaku?.players?.get(guildId);
+  const paused = Boolean(player?.paused);
+  const mode = repeatMode(guildId);
+  const row1 = new ActionRowBuilder().addComponents(
+    withEmoji(new ButtonBuilder().setCustomId("music_ctl:toggle").setLabel(paused ? "resume" : "pause").setStyle(paused ? ButtonStyle.Success : ButtonStyle.Primary), paused ? E.resume : E.pause),
+    withEmoji(new ButtonBuilder().setCustomId("music_ctl:prev").setLabel("previous").setStyle(ButtonStyle.Secondary), E.prev),
+    withEmoji(new ButtonBuilder().setCustomId("music_ctl:skip").setLabel("skip").setStyle(ButtonStyle.Secondary), E.skip),
+    withEmoji(new ButtonBuilder().setCustomId("music_ctl:stop").setLabel("stop").setStyle(ButtonStyle.Danger), E.stop),
+    withEmoji(new ButtonBuilder().setCustomId("music_ctl:shuffle").setLabel("shuffle").setStyle(ButtonStyle.Secondary), E.shuffle)
+  );
+  const row2 = new ActionRowBuilder().addComponents(
+    withEmoji(new ButtonBuilder().setCustomId("music_ctl:repeat").setLabel(`repeat: ${mode}`).setStyle(mode === "off" ? ButtonStyle.Secondary : ButtonStyle.Success), E.repeat),
+    withEmoji(new ButtonBuilder().setCustomId("music_ctl:vol_down").setLabel("vol -").setStyle(ButtonStyle.Secondary), E.voice),
+    withEmoji(new ButtonBuilder().setCustomId("music_ctl:vol_up").setLabel("vol +").setStyle(ButtonStyle.Secondary), E.voice),
+    withEmoji(new ButtonBuilder().setCustomId("music_ctl:queue").setLabel("queue").setStyle(ButtonStyle.Secondary), E.queue),
+    withEmoji(new ButtonBuilder().setCustomId("music_ctl:clear").setLabel("clear queue").setStyle(ButtonStyle.Danger), E.stop)
+  );
+  return [row1, row2];
+}
+
+async function refreshStoredPanel(client, guildId) {
+  if (!client) return;
+  const settings = settingsCache.get(String(guildId));
+  if (!settings?.panel_channel_id || !settings?.panel_message_id) return;
+  try {
+    const guild = client.guilds?.cache?.get?.(guildId);
+    let channel = guild?.channels?.cache?.get?.(settings.panel_channel_id);
+    if (!channel && typeof guild?.channels?.fetch === "function") channel = await guild.channels.fetch(settings.panel_channel_id);
+    if (!channel?.messages?.fetch) return;
+    const message = await channel.messages.fetch(settings.panel_message_id);
+    if (message?.edit) {
+      await message.edit({
+        embeds: [buildPanelEmbed(client, guildId)],
+        components: buildPanelRows(client, guildId),
+      });
+    }
+  } catch {
+    // The panel may have been deleted. The buttons still work from any copy.
+  }
+}
+
+async function postOrUpdatePanel(client, guild, channel) {
+  const settings = await loadSettings(client, guild.id);
+  const sameChannel = settings.panel_channel_id === channel.id;
+  let message = null;
+  if (sameChannel && settings.panel_message_id) {
+    try {
+      const old = await channel.messages.fetch(settings.panel_message_id);
+      if (old?.edit) {
+        const edited = await old.edit({
+          embeds: [buildPanelEmbed(client, guild.id)],
+          components: buildPanelRows(client, guild.id),
+        });
+        message = edited || old;
+      }
+    } catch {}
+  }
+  const updated = Boolean(message);
+  if (!message) {
+    message = await channel.send({
+      embeds: [buildPanelEmbed(client, guild.id)],
+      components: buildPanelRows(client, guild.id),
+    });
+  }
+  settings.panel_channel_id = channel.id;
+  settings.panel_message_id = message.id;
+  await saveSettings(client, guild.id, settings);
+  return { message, updated };
+}
+
+async function handleDjCommand(interaction, client) {
+  const guild = interaction.guild;
+  const member = interaction.member;
+  const admin = Boolean(member?.permissions?.has?.(PermissionFlagsBits.Administrator));
+  const enabledOpt = interaction.options.getBoolean("enabled");
+  const roleOpt = interaction.options.getRole("role");
+  const channelOpt = interaction.options.getChannel("channel");
+  const hasAdminOptions = typeof enabledOpt === "boolean" || Boolean(roleOpt) || Boolean(channelOpt);
+  if (hasAdminOptions && !admin) {
+    return interaction.editReply(`${E.error} only admins can change DJ settings or post the panel.`);
+  }
+  if (channelOpt && channelOpt.type !== ChannelType.GuildText) {
+    return interaction.editReply(`${E.error} pick a normal text channel for the DJ panel.`);
+  }
+
+  const settings = await loadSettings(client, guild.id);
+  let changed = false;
+
+  if (roleOpt) {
+    settings.dj_role_id = roleOpt.id;
+    changed = true;
+  }
+  if (typeof enabledOpt === "boolean") {
+    if (enabledOpt) {
+      if (!settings.dj_role_id) {
+        const fallback = guild.roles?.cache?.find?.((r) => String(r.name || "").toLowerCase() === "dj");
+        if (!fallback) {
+          return interaction.editReply(`${E.error} pick a DJ role first: \`/music dj enabled:true role:@DJ\`.`);
+        }
+        settings.dj_role_id = fallback.id;
+      }
+      settings.dj_enabled = true;
+    } else {
+      settings.dj_enabled = false;
+    }
+    changed = true;
+  }
+  if (changed) await saveSettings(client, guild.id, settings);
+
+  let panelLine = "";
+  if (channelOpt) {
+    try {
+      const result = await postOrUpdatePanel(client, guild, channelOpt);
+      const url = result.message.url || `https://discord.com/channels/${guild.id}/${channelOpt.id}/${result.message.id}`;
+      panelLine = `\n${E.link} [open the DJ panel](${url}) in <#${channelOpt.id}>.`;
+    } catch (err) {
+      console.error("[music] DJ panel post failed:", err?.message || err);
+      return interaction.editReply(`${E.error} could not post the DJ panel there. check my send message permission.`);
+    }
+  } else if (changed) {
+    refreshStoredPanel(client, guild.id).catch(() => {});
+  }
+
+  const roleText = settings.dj_role_id ? `<@&${settings.dj_role_id}>` : "not set";
+  const can = canControl(member, settings);
+  const embed = new EmbedBuilder()
+    .setColor(COLOR)
+    .setTitle(`${E.dj} DJ Mode`)
+    .setDescription(
+      `${settings.dj_enabled ? E.on : E.off} **DJ mode:** ${settings.dj_enabled ? "on" : "off"}\n` +
+      `${E.settings} **DJ role:** ${roleText}\n` +
+      `${E.agree} **you can control music:** ${can ? "yes" : "no"}${panelLine}`
+    )
+    .setFooter({ text: settings.dj_enabled ? "only admins and the DJ role can control playback" : "everyone can control playback" });
+  return interaction.editReply({ embeds: [embed] });
+}
+
+async function playPrevious(player, guildId) {
+  const hist = history.get(guildId) || [];
+  if (!hist.length) return { ok: false, message: `${E.error} there is no previous song.` };
+  const prev = hist.pop();
+  history.set(guildId, hist);
+  const queue = queues.get(guildId) || [];
+  const current = queue[0] || null;
+  const rest = queue.slice(1).filter((t) => t && t !== prev && t.encoded !== prev.encoded);
+  queue.splice(0, queue.length, prev);
+  if (current) queue.push(current);
+  queue.push(...rest);
+  queues.set(guildId, queue);
+  clearEndWatcher(guildId);
+  try {
+    await playNext(player, guildId);
+  } catch (err) {
+    console.error("[music] previous failed:", err?.message || err);
+    return { ok: false, message: `${E.error} could not play the previous song: ${playerError(err)}` };
+  }
+  return { ok: true, message: `${E.prev} playing previous: ${trackLabel(prev.info)}` };
+}
+
+async function stopAndLeave(client, guildId, refreshPanel = true) {
+  queues.delete(guildId);
+  markers.delete(guildId);
+  history.delete(guildId);
+  repeatModes.delete(guildId);
+  volumes.delete(guildId);
+  advanceLog.delete(guildId);
+  failureNoted.delete(guildId);
+  pendingFallbacks.delete(guildId);
+  clearEndWatcher(guildId);
+  await client.shoukaku.leaveVoiceChannel(guildId).catch(() => {});
+  if (refreshPanel) refreshStoredPanel(client, guildId).catch(() => {});
+}
+
+async function handleButton(interaction) {
+  if (!String(interaction.customId || "").startsWith("music_ctl:")) return;
+  const client = interaction.client;
+  botClient = client;
+  const guildId = interaction.guildId;
+  const replyError = (message) => interaction.reply({ content: message, ephemeral: true }).catch(() => {});
+  if (!guildId || !interaction.guild) return replyError(`${E.error} music controls only work in a server.`);
+
+  let settings;
+  try {
+    settings = await loadSettings(client, guildId);
+  } catch {
+    settings = defaultMusicSettings();
+  }
+  const action = String(interaction.customId).slice("music_ctl:".length);
+  if (action !== "queue" && !canControl(interaction.member, settings)) {
+    return replyError(controlDeniedText(settings));
+  }
+  if (!client.shoukaku) return replyError(`${E.error} Lavalink is not initialized.`);
+  if (interaction.channel && typeof interaction.channel.send === "function") {
+    textChannels.set(guildId, interaction.channel);
+  }
+  const player = client.shoukaku.players?.get(guildId);
+  const queue = queues.get(guildId) || [];
+
+  const refreshPanel = async () => {
+    const payload = { embeds: [buildPanelEmbed(client, guildId)], components: buildPanelRows(client, guildId) };
+    let updated = false;
+    if (interaction.message) {
+      updated = await interaction.update(payload).then(() => true).catch(() => false);
+    }
+    if (!updated) {
+      await interaction.reply({ ...payload, ephemeral: true }).catch(() => {});
+    }
+    const panelId = settingsCache.get(String(guildId))?.panel_message_id;
+    if (!interaction.message || String(interaction.message.id) !== String(panelId)) {
+      refreshStoredPanel(client, guildId).catch(() => {});
+    }
+  };
+
+  try {
+    if (action === "queue") {
+      if (!queue.length) return replyError(`${E.error} queue is empty.`);
+      return interaction.reply({ embeds: [buildQueueEmbed(guildId)], ephemeral: true }).catch(() => {});
+    }
+    if (!player) return replyError(`${E.error} i'm not in a voice channel.`);
+
+    if (action === "toggle") {
+      if (!queue[0]) return replyError(`${E.error} nothing is playing.`);
+      await player.setPaused(!player.paused);
+      return await refreshPanel();
+    }
+    if (action === "skip") {
+      if (queue.length === 0) return replyError(`${E.error} queue is empty.`);
+      await advanceQueue(player, guildId, null, { natural: false, failed: false, guard: false, stopWhenEmpty: true, refresh: false });
+      return await refreshPanel();
+    }
+    if (action === "prev") {
+      const result = await playPrevious(player, guildId);
+      if (!result.ok) return replyError(result.message);
+      return await refreshPanel();
+    }
+    if (action === "stop") {
+      await stopAndLeave(client, guildId, false);
+      return await refreshPanel();
+    }
+    if (action === "shuffle") {
+      if (queue.length < 3) return replyError(`${E.shuffle} need at least 2 waiting songs to shuffle.`);
+      const upcoming = queue.slice(1);
+      shuffleArray(upcoming);
+      queue.splice(1, upcoming.length, ...upcoming);
+      return await refreshPanel();
+    }
+    if (action === "repeat") {
+      const next = REPEAT_MODES[(REPEAT_MODES.indexOf(repeatMode(guildId)) + 1) % REPEAT_MODES.length];
+      repeatModes.set(guildId, next);
+      return await refreshPanel();
+    }
+    if (action === "vol_down" || action === "vol_up") {
+      const current = volumes.get(guildId) ?? 100;
+      const next = Math.min(100, Math.max(1, current + (action === "vol_up" ? 10 : -10)));
+      volumes.set(guildId, next);
+      await player.setGlobalVolume(next * 10);
+      return await refreshPanel();
+    }
+    if (action === "clear") {
+      if (queue.length <= 1) return replyError(`${E.error} nothing is waiting in the queue.`);
+      queue.splice(1);
+      return await refreshPanel();
+    }
+    return replyError(`${E.error} unknown button.`);
+  } catch (err) {
+    console.error("[music] control button failed:", err?.message || err);
+    if (!interaction.replied && !interaction.deferred) {
+      return replyError(`${E.error} something went wrong: ${playerError(err)}`);
+    }
+  }
+}
+
 // ── OTHER SOURCES (when a search result cannot be played here) ──
 function firstTrackFromResult(result, identifier) {
   const type = String(result?.loadType || "").toLowerCase();
@@ -600,7 +1140,7 @@ async function tryFallbackSources(player, guildId, entry, words, tried, candidat
       console.warn(`[music] fallback to ${candidate.source} failed:`, err?.message || err);
     }
   }
-  send(textChannels.get(guildId), `❌ no playable copy of **${safe(words, 60)}** found on ${candidates.map((c) => sourceName(c.source)).join(", ")}.`);
+  send(textChannels.get(guildId), `${E.error} no playable copy of **${safe(words, 60)}** found on ${candidates.map((c) => sourceName(c.source)).join(", ")}.`);
   return false;
 }
 
@@ -645,34 +1185,56 @@ function startEndWatcher(player, guildId) {
       return;
     }
 
-    // end marker reached: go to the next track
-    const queue = queues.get(guildId);
-    if (queue && queue.length > 0) {
-      queue.shift();
-      if (queue.length > 0) await playNext(player, guildId);
-      else await player.stopTrack().catch(() => {});
-    } else {
-      await player.stopTrack().catch(() => {});
-    }
+    // end marker reached: treat it like the song finished
+    await advanceQueue(player, guildId, null, { natural: true, failed: false, guard: false, stopWhenEmpty: true });
   }, 1000);
 
   endWatchers.set(guildId, interval);
 }
 
-function advanceQueue(player, guildId, encoded) {
+async function advanceQueue(player, guildId, encoded, opts = {}) {
+  const { natural = false, failed = false, guard = true, stopWhenEmpty = false, refresh = true } = opts;
   const queue = queues.get(guildId);
-  if (!queue || queue.length === 0) return;
-  if (encoded) {
+  if (!queue || queue.length === 0) return false;
+  if (guard && encoded) {
     const last = advanceLog.get(guildId);
     // A track can fail with TrackExceptionEvent and TrackEndEvent(loadFailed).
     // Both describe the same track, so only move past it once.
-    if (last && last.encoded === encoded && Date.now() - last.at < ADVANCE_GUARD_MS) return;
+    if (last && last.encoded === encoded && Date.now() - last.at < ADVANCE_GUARD_MS) return false;
     advanceLog.set(guildId, { encoded, at: Date.now() });
   }
   clearEndWatcher(guildId);
+  const mode = repeatMode(guildId);
+  const current = queue[0];
+
+  if (natural && !failed && mode === "track" && current) {
+    failureNoted.delete(guildId);
+    try {
+      await playNext(player, guildId);
+    } catch (err) {
+      console.error("[music] repeat failed:", err?.message || err);
+      return false;
+    }
+    return true;
+  }
+
   queue.shift();
-  if (queue.length === 0) return;
-  playNext(player, guildId).catch((err) => console.error("[music] next track failed:", err.message || err));
+  if (current && !failed) pushHistory(guildId, current);
+  if (natural && !failed && mode === "queue" && current) queue.push(current);
+
+  if (queue.length === 0) {
+    if (stopWhenEmpty) await player.stopTrack().catch(() => {});
+    if (refresh) refreshStoredPanel(botClient, guildId).catch(() => {});
+    return false;
+  }
+
+  try {
+    await playNext(player, guildId);
+    return true;
+  } catch (err) {
+    console.error("[music] next track failed:", err?.message || err);
+    return false;
+  }
 }
 
 function scheduleFallbackAdvance(player, guildId, entry, encoded) {
@@ -681,7 +1243,7 @@ function scheduleFallbackAdvance(player, guildId, entry, encoded) {
     if (!queue || queue.length === 0) return;
     const current = queue[0];
     if (entry ? current !== entry : (encoded && current.encoded !== encoded)) return;
-    advanceQueue(player, guildId, encoded);
+    advanceQueue(player, guildId, encoded, { natural: false, failed: true, stopWhenEmpty: true });
   }, FAILURE_ADVANCE_DELAY_MS);
   if (typeof timer.unref === "function") timer.unref();
 }
@@ -700,7 +1262,8 @@ function hookPlayer(player, guildId) {
     failureNoted.delete(guildId);
     const title = info?.title || "unknown";
     const uri = info?.uri || current.info?.uri || "";
-    send(textChannels.get(guildId), `🎵 now playing: ${uri ? `**[${title}](${uri})**` : `**${title}**`}`);
+    send(textChannels.get(guildId), `${E.voice} now playing: ${uri ? `**[${title}](${uri})**` : `**${title}**`}`);
+    refreshStoredPanel(botClient, guildId).catch(() => {});
   });
 
   player.on("end", (data) => {
@@ -725,12 +1288,12 @@ function hookPlayer(player, guildId) {
           const q = queues.get(guildId);
           if (!q || q[0] !== current) return;
           failureNoted.delete(guildId);
-          advanceQueue(player, guildId, encoded);
+          advanceQueue(player, guildId, encoded, { natural: false, failed: true });
         })
         .catch((err) => {
           console.error("[music] fallback failed:", err?.message || err);
           const q = queues.get(guildId);
-          if (q && q[0] === current) advanceQueue(player, guildId, encoded);
+          if (q && q[0] === current) advanceQueue(player, guildId, encoded, { natural: false, failed: true });
         });
       return;
     }
@@ -738,13 +1301,13 @@ function hookPlayer(player, guildId) {
       const noted = failureNoted.get(guildId);
       if (!noted || noted.encoded !== encoded || Date.now() - noted.at > FAILURE_NOTE_TTL_MS) {
         const info = data?.track?.info || current.info;
-        send(textChannels.get(guildId), `❌ could not play ${info ? trackLabel(info) : "that track"}. the music server could not play it. try another search result or another upload.`);
+        send(textChannels.get(guildId), `${E.error} could not play ${info ? trackLabel(info) : "that track"}. the music server could not play it. try another search result or another upload.`);
       }
       failureNoted.delete(guildId);
     } else {
       failureNoted.delete(guildId);
     }
-    advanceQueue(player, guildId, encoded);
+    advanceQueue(player, guildId, encoded, { natural: reason === "finished", failed: reason === "loadfailed" });
   });
 
   player.on("exception", (data) => {
@@ -766,7 +1329,7 @@ function hookPlayer(player, guildId) {
     const meta = entry.__music;
     const candidates = meta && isRetryableTrackError(exception) ? fallbackCandidates(caps, meta.tried) : [];
     if (candidates.length) {
-      send(textChannels.get(guildId), `❌ ${why} trying **${sourceName(candidates[0].source)}** instead...`);
+      send(textChannels.get(guildId), `${E.error} ${why} trying **${sourceName(candidates[0].source)}** instead...`);
       const pending = tryFallbackSources(player, guildId, entry, meta.words, meta.tried || [], candidates).catch((err) => {
         console.error("[music] fallback failed:", err?.message || err);
         return false;
@@ -782,7 +1345,7 @@ function hookPlayer(player, guildId) {
       return;
     }
 
-    send(textChannels.get(guildId), `❌ ${why}`);
+    send(textChannels.get(guildId), `${E.error} ${why}`);
     // The node normally sends TrackEndEvent(loadFailed) right after this. If it
     // does not, move on so the queue cannot stall.
     scheduleFallbackAdvance(player, guildId, entry, encoded);
@@ -797,7 +1360,7 @@ function hookPlayer(player, guildId) {
     const encoded = String(entry.encoded || eventEncoded || player.track || "");
     const info = data?.track?.info || entry.info;
     failureNoted.set(guildId, { encoded, at: Date.now() });
-    send(textChannels.get(guildId), `⚠️ ${info ? trackLabel(info) : "the track"} got stuck. skipping to the next track.`);
+    send(textChannels.get(guildId), `${E.warn} ${info ? trackLabel(info) : "the track"} got stuck. skipping to the next track.`);
     scheduleFallbackAdvance(player, guildId, entry, encoded);
   });
 
@@ -808,7 +1371,7 @@ function hookPlayer(player, guildId) {
     const prev = lastVoiceClose.get(guildId);
     if (prev && prev.code === code && Date.now() - prev.at < 20000) return;
     lastVoiceClose.set(guildId, { code, at: Date.now() });
-    send(textChannels.get(guildId), `❌ voice connection closed: ${why}`);
+    send(textChannels.get(guildId), `${E.error} voice connection closed: ${why}`);
   });
 }
 
@@ -829,9 +1392,10 @@ async function playNext(player, guildId) {
     if (gm && gm.end !== null) startEndWatcher(player, guildId);
   } catch (err) {
     console.error("[music] play failed:", err?.message || err);
-    send(channel, `❌ could not play ${track?.info ? trackLabel(track.info) : "that track"}: ${playerError(err)}`);
+    send(channel, `${E.error} could not play ${track?.info ? trackLabel(track.info) : "that track"}: ${playerError(err)}`);
     queue.shift();
     if (queue.length > 0) await playNext(player, guildId);
+    else refreshStoredPanel(botClient, guildId).catch(() => {});
   }
 }
 
@@ -888,18 +1452,54 @@ module.exports = {
         .addStringOption((o) => o.setName("time").setDescription("e.g. 2:45").setRequired(true))
     )
     .addSubcommand((s) => s.setName("player-loop").setDescription("toggle looping between markers"))
-    .addSubcommand((s) => s.setName("player-clear").setDescription("clear all markers")),
+    .addSubcommand((s) => s.setName("player-clear").setDescription("clear all markers"))
+    .addSubcommand((s) =>
+      s.setName("dj").setDescription("set up DJ mode and post the DJ control panel")
+        .addBooleanOption((o) => o.setName("enabled").setDescription("turn DJ-only controls on or off (admin)").setRequired(false))
+        .addRoleOption((o) => o.setName("role").setDescription("role that can control music in DJ mode (admin)").setRequired(false))
+        .addChannelOption((o) => o.setName("channel").setDescription("text channel for the DJ control panel (admin)").setRequired(false).addChannelTypes(ChannelType.GuildText))
+    )
+    .addSubcommand((s) =>
+      s.setName("repeat").setDescription("set repeat mode")
+        .addStringOption((o) => o.setName("mode").setDescription("what to repeat").setRequired(true)
+          .addChoices(
+            { name: "Off", value: "off" },
+            { name: "Current song", value: "track" },
+            { name: "Whole queue", value: "queue" }
+          ))
+    )
+    .addSubcommand((s) => s.setName("shuffle").setDescription("shuffle the upcoming songs"))
+    .addSubcommand((s) => s.setName("previous").setDescription("play the previous song"))
+    .addSubcommand((s) =>
+      s.setName("jump").setDescription("jump to a song in the queue")
+        .addIntegerOption((o) => o.setName("position").setDescription("queue position (1 = current, 2 = next)").setRequired(true).setMinValue(1))
+    )
+    .addSubcommand((s) =>
+      s.setName("remove").setDescription("remove a waiting song from the queue")
+        .addIntegerOption((o) => o.setName("position").setDescription("queue position (2 = next)").setRequired(true).setMinValue(2))
+    )
+    .addSubcommand((s) =>
+      s.setName("move").setDescription("move a waiting song to another queue position")
+        .addIntegerOption((o) => o.setName("from").setDescription("current position (2 = next)").setRequired(true).setMinValue(2))
+        .addIntegerOption((o) => o.setName("to").setDescription("new position (2 = next)").setRequired(true).setMinValue(2))
+    )
+    .addSubcommand((s) =>
+      s.setName("seek").setDescription("jump to a time in the current song")
+        .addStringOption((o) => o.setName("time").setDescription("time like 1:30 or 90").setRequired(true))
+    )
+    .addSubcommand((s) => s.setName("clear").setDescription("clear all waiting songs (keeps the current song)")),
 
   async execute(interaction) {
     try {
       await run(interaction);
     } catch (err) {
       console.error("[music] command failed:", err);
-      const msg = `❌ something went wrong: ${err.message || err}`;
+      const msg = `${E.error} something went wrong: ${err.message || err}`;
       if (interaction.deferred || interaction.replied) await interaction.editReply(msg).catch(() => {});
       else await interaction.reply({ content: msg, ephemeral: true }).catch(() => {});
     }
   },
+  handleButton,
 };
 
 async function run(interaction) {
@@ -908,24 +1508,33 @@ async function run(interaction) {
   const member = interaction.member;
   const client = interaction.client;
   const textChannel = interaction.channel;
+  botClient = client;
 
-  await interaction.deferReply();
+  await interaction.deferReply(sub === "dj" ? { ephemeral: true } : {});
+  await loadSettings(client, guildId);
 
-  if (!client.shoukaku) return interaction.editReply("❌ Lavalink is not initialized.");
+  if (!client.shoukaku) return interaction.editReply(`${E.error} Lavalink is not initialized.`);
+  if (sub === "dj") return handleDjCommand(interaction, client);
+
   const node = getNode(client);
-  if (!node) return interaction.editReply("❌ the music server is not connected yet. try again in a moment.");
+  if (!node) return interaction.editReply(`${E.error} the music server is not connected yet. try again in a moment.`);
 
   let player = client.shoukaku.players.get(guildId);
   const queue = queues.get(guildId) || [];
   const gm = markers.get(guildId) || { start: null, end: null, loop: false };
+  const settings = settingsCache.get(String(guildId)) || defaultMusicSettings();
 
   if (textChannel) textChannels.set(guildId, textChannel);
+
+  if (CONTROL_SUBS.has(sub) && !canControl(member, settings)) {
+    return interaction.editReply({ embeds: [errorNotice(controlDeniedText(settings))] });
+  }
 
   // ── JOIN ──
   if (sub === "join") {
     const vc = member?.voice?.channel;
-    if (!vc) return interaction.editReply("❌ you must be in a voice channel.");
-    if (player) return interaction.editReply("❌ i'm already in a voice channel.");
+    if (!vc) return interaction.editReply(`${E.error} you must be in a voice channel.`);
+    if (player) return interaction.editReply(`${E.error} i'm already in a voice channel.`);
 
     try {
       player = await client.shoukaku.joinVoiceChannel({
@@ -934,9 +1543,9 @@ async function run(interaction) {
         shardId: interaction.guild.shardId,
         deaf: false,
       });
-      return interaction.editReply(`🔊 joined **${vc.name}**.`);
+      return interaction.editReply(`${E.voice} joined **${vc.name}**.`);
     } catch (err) {
-      return interaction.editReply(`❌ failed to join: ${err.message}`);
+      return interaction.editReply(`${E.error} failed to join: ${err.message}`);
     }
   }
 
@@ -944,7 +1553,7 @@ async function run(interaction) {
   if (sub === "sources") {
     const info = await getNodeInfo(node);
     const caps = capsFromInfo(info);
-    const embed = new EmbedBuilder().setColor(COLOR).setTitle("🎛️ Music Server Sources");
+    const embed = new EmbedBuilder().setColor(COLOR).setTitle(`${E.settings} Music Server Sources`);
     if (!info) {
       embed.setDescription("the music server did not report its sources. the bot will try SoundCloud for searches.");
       return interaction.editReply({ embeds: [embed] });
@@ -969,7 +1578,7 @@ async function run(interaction) {
   // ── PLAY ──
   if (sub === "play") {
     const vc = member?.voice?.channel;
-    if (!vc) return interaction.editReply("❌ you must be in a voice channel.");
+    if (!vc) return interaction.editReply(`${E.error} you must be in a voice channel.`);
 
     const query = interaction.options.getString("query");
     const provider = interaction.options.getString("provider") || null;
@@ -977,23 +1586,23 @@ async function run(interaction) {
     const prepared = prepareQuery(query, provider, caps);
     if (prepared.error) return interaction.editReply(prepared.error);
 
-    await interaction.editReply("⏳ looking for the song...");
+    await interaction.editReply(`${E.loading} looking for the song...`);
 
     let resolved;
     try {
       resolved = await resolveWithFallback(node, prepared.identifier, query, caps);
     } catch (err) {
       console.error("[music] resolve failed:", err?.message || err);
-      return interaction.editReply(`❌ ${resolveError(err)}`);
+      return interaction.editReply(`${E.error} ${resolveError(err)}`);
     }
 
     const result = resolved.result;
     const type = String(result?.loadType || "").toLowerCase();
     if (!result || type === "empty") {
-      return interaction.editReply(`❌ no results found for **${safe(query, 80)}**. try another spelling, or pick a provider.`);
+      return interaction.editReply(`${E.error} no results found for **${safe(query, 80)}**. try another spelling, or pick a provider.`);
     }
     if (type === "error") {
-      return interaction.editReply(`❌ ${loadError(result.data, resolved.identifier, caps)}`);
+      return interaction.editReply(`${E.error} ${loadError(result.data, resolved.identifier, caps)}`);
     }
 
     let tracksToAdd = [];
@@ -1016,7 +1625,7 @@ async function run(interaction) {
     }
 
     tracksToAdd = tracksToAdd.filter((t) => t && t.encoded);
-    if (!tracksToAdd.length) return interaction.editReply("❌ could not load that track. the search returned no playable results.");
+    if (!tracksToAdd.length) return interaction.editReply(`${E.error} could not load that track. the search returned no playable results.`);
 
     // Remember where this track came from, so an unplayable one can be looked
     // up on another source the node has (Deezer, Spotify, ...).
@@ -1044,7 +1653,7 @@ async function run(interaction) {
         });
       } catch (err) {
         player = client.shoukaku.players.get(guildId);
-        if (!player) return interaction.editReply(`❌ failed to join your voice channel: ${err.message}`);
+        if (!player) return interaction.editReply(`${E.error} failed to join your voice channel: ${err.message}`);
       }
     }
 
@@ -1060,7 +1669,7 @@ async function run(interaction) {
 
     const embed = new EmbedBuilder()
       .setColor(COLOR)
-      .setTitle("🎵 Added to Queue")
+      .setTitle(`${E.voice} Added to Queue`)
       .setDescription(added);
 
     return interaction.editReply({ embeds: [embed] });
@@ -1070,36 +1679,151 @@ async function run(interaction) {
   if (sub === "player-set") {
     const timeStr = interaction.options.getString("time");
     const ms = parseTime(timeStr);
-    if (ms === null) return interaction.editReply("❌ invalid time format (use 1:30).");
+    if (ms === null) return interaction.editReply(`${E.error} invalid time format (use 1:30).`);
     gm.start = ms;
     markers.set(guildId, gm);
     if (player && player.track) await player.seekTo(ms).catch(() => {});
-    return interaction.editReply(`⏩ start marker set to **${formatTime(ms)}**.`);
+    return interaction.editReply(`${E.timer} start marker set to **${formatTime(ms)}**.`);
   }
 
   if (sub === "player-end") {
     const timeStr = interaction.options.getString("time");
     const ms = parseTime(timeStr);
-    if (ms === null) return interaction.editReply("❌ invalid time format (use 1:30).");
+    if (ms === null) return interaction.editReply(`${E.error} invalid time format (use 1:30).`);
     gm.end = ms;
     markers.set(guildId, gm);
     if (player && player.track) startEndWatcher(player, guildId);
-    return interaction.editReply(`⏹️ end marker set to **${formatTime(ms)}**.`);
+    return interaction.editReply(`${E.timer} end marker set to **${formatTime(ms)}**.`);
   }
 
   if (sub === "player-loop") {
     gm.loop = !gm.loop;
     markers.set(guildId, gm);
-    return interaction.editReply(`🔁 marker loop is now **${gm.loop ? "ON" : "OFF"}**.`);
+    return interaction.editReply(`${E.repeat} marker loop is now **${gm.loop ? "on" : "off"}**.`);
   }
 
   if (sub === "player-clear") {
     markers.delete(guildId);
     clearEndWatcher(guildId);
-    return interaction.editReply("🧹 markers cleared.");
+    return interaction.editReply(`${E.stop} markers cleared.`);
   }
 
-  if (!player) return interaction.editReply("❌ i'm not in a voice channel.");
+  if (!player) return interaction.editReply(`${E.error} i'm not in a voice channel.`);
+
+  // ── REPEAT / SHUFFLE / QUEUE CONTROLS ──
+  if (sub === "repeat") {
+    const mode = interaction.options.getString("mode");
+    if (!REPEAT_MODES.includes(mode)) return interaction.editReply({ embeds: [errorNotice(`${E.error} unknown repeat mode.`)] });
+    repeatModes.set(guildId, mode);
+    refreshStoredPanel(client, guildId).catch(() => {});
+    const label = mode === "track" ? "current song" : mode === "queue" ? "whole queue" : "off";
+    return interaction.editReply({ embeds: [noticeEmbed(`${E.repeat} repeat is now **${label}**.`)] });
+  }
+
+  if (sub === "shuffle") {
+    if (queue.length < 3) {
+      return interaction.editReply({ embeds: [errorNotice(`${E.shuffle} need at least 2 waiting songs to shuffle.`)] });
+    }
+    const upcoming = queue.slice(1);
+    shuffleArray(upcoming);
+    queue.splice(1, upcoming.length, ...upcoming);
+    refreshStoredPanel(client, guildId).catch(() => {});
+    return interaction.editReply({
+      embeds: [new EmbedBuilder().setColor(COLOR).setTitle(`${E.shuffle} Queue Shuffled`)
+        .setDescription(`shuffled **${upcoming.length}** waiting songs.`)],
+    });
+  }
+
+  if (sub === "previous") {
+    const result = await playPrevious(player, guildId);
+    if (!result.ok) return interaction.editReply({ embeds: [errorNotice(result.message)] });
+    refreshStoredPanel(client, guildId).catch(() => {});
+    return interaction.editReply({ embeds: [noticeEmbed(result.message)] });
+  }
+
+  if (sub === "jump") {
+    if (queue.length === 0) return interaction.editReply({ embeds: [errorNotice(`${E.error} queue is empty.`)] });
+    const pos = interaction.options.getInteger("position");
+    if (pos < 1 || pos > queue.length) {
+      return interaction.editReply({ embeds: [errorNotice(`${E.error} the queue only has **${queue.length}** song(s).`)] });
+    }
+    const target = queue[pos - 1];
+    if (pos > 1) {
+      const skipped = queue.splice(0, pos - 1);
+      for (const track of skipped) pushHistory(guildId, track);
+    }
+    clearEndWatcher(guildId);
+    await playNext(player, guildId);
+    refreshStoredPanel(client, guildId).catch(() => {});
+    const verb = pos === 1 ? "restarted" : "jumped to";
+    return interaction.editReply({
+      embeds: [noticeEmbed(`${E.search} ${verb} ${trackLabel(target?.info)}.`)],
+    });
+  }
+
+  if (sub === "remove") {
+    const pos = interaction.options.getInteger("position");
+    if (pos < 2) return interaction.editReply({ embeds: [errorNotice(`${E.error} use \`/music skip\` to skip the current song.`)] });
+    if (pos > queue.length) {
+      return interaction.editReply({ embeds: [errorNotice(`${E.error} the queue only has **${queue.length}** song(s).`)] });
+    }
+    const [removed] = queue.splice(pos - 1, 1);
+    refreshStoredPanel(client, guildId).catch(() => {});
+    return interaction.editReply({
+      embeds: [new EmbedBuilder().setColor(COLOR).setTitle(`${E.stop} Song Removed`)
+        .setDescription(`removed ${trackLabel(removed?.info)} from position **${pos}**.`)],
+    });
+  }
+
+  if (sub === "move") {
+    const from = interaction.options.getInteger("from");
+    const to = interaction.options.getInteger("to");
+    if (from < 2 || to < 2) {
+      return interaction.editReply({ embeds: [errorNotice(`${E.error} only waiting songs can be moved. position 2 is the next song.`)] });
+    }
+    if (from > queue.length || to > queue.length) {
+      return interaction.editReply({ embeds: [errorNotice(`${E.error} the queue only has **${queue.length}** song(s).`)] });
+    }
+    if (from === to) return interaction.editReply({ embeds: [errorNotice(`${E.error} pick two different positions.`)] });
+    const [track] = queue.splice(from - 1, 1);
+    queue.splice(to - 1, 0, track);
+    refreshStoredPanel(client, guildId).catch(() => {});
+    return interaction.editReply({
+      embeds: [new EmbedBuilder().setColor(COLOR).setTitle(`${E.pencil} Queue Updated`)
+        .setDescription(`moved ${trackLabel(track?.info)} from position **${from}** to **${to}**.`)],
+    });
+  }
+
+  if (sub === "seek") {
+    const ms = parseTime(interaction.options.getString("time"));
+    if (ms === null || ms < 0) return interaction.editReply({ embeds: [errorNotice(`${E.error} invalid time format (use 1:30).`)] });
+    const current = queue[0];
+    const length = Number(current?.info?.length || 0);
+    if (length && ms >= length) {
+      return interaction.editReply({ embeds: [errorNotice(`${E.error} this song is only **${formatTime(length)}** long.`)] });
+    }
+    try {
+      await player.seekTo(ms);
+    } catch (err) {
+      return interaction.editReply({ embeds: [errorNotice(`${E.error} could not seek: ${playerError(err)}`)] });
+    }
+    if (markers.get(guildId)?.end) startEndWatcher(player, guildId);
+    refreshStoredPanel(client, guildId).catch(() => {});
+    return interaction.editReply({ embeds: [noticeEmbed(`${E.timer} seeked to **${formatTime(ms)}**.`)] });
+  }
+
+  if (sub === "clear") {
+    if (queue.length <= 1) {
+      return interaction.editReply({ embeds: [errorNotice(`${E.error} nothing is waiting in the queue.`)] });
+    }
+    const removed = queue.length - 1;
+    queue.splice(1);
+    refreshStoredPanel(client, guildId).catch(() => {});
+    return interaction.editReply({
+      embeds: [new EmbedBuilder().setColor(COLOR).setTitle(`${E.stop} Queue Cleared`)
+        .setDescription(`removed **${removed}** waiting song(s). the current song keeps playing.`)],
+    });
+  }
 
   // ── FILTERS ──
   if (sub === "filter") {
@@ -1107,7 +1831,7 @@ async function run(interaction) {
 
     if (filterType === "reset") {
       await player.clearFilters().catch(() => player.setFilters({}));
-      return interaction.editReply({ embeds: [new EmbedBuilder().setColor(COLOR).setDescription("🎛️ Applied: **All Filters Removed**")] });
+      return interaction.editReply({ embeds: [new EmbedBuilder().setColor(COLOR).setDescription(`${E.filter} Applied: **All Filters Removed**`)] });
     }
 
     let filters = {};
@@ -1135,70 +1859,60 @@ async function run(interaction) {
       filterName = "**Vibrato**";
     }
 
-    if (!filterName) return interaction.editReply("❌ unknown filter.");
+    if (!filterName) return interaction.editReply(`${E.error} unknown filter.`);
     await player.setFilters(filters);
-    return interaction.editReply({ embeds: [new EmbedBuilder().setColor(COLOR).setDescription(`🎛️ Applied: ${filterName}`)] });
+    return interaction.editReply({ embeds: [new EmbedBuilder().setColor(COLOR).setDescription(`${E.filter} Applied: ${filterName}`)] });
   }
 
   // ── BASIC CONTROLS ──
   if (sub === "skip") {
-    if (queue.length === 0) return interaction.editReply("❌ queue is empty.");
-    clearEndWatcher(guildId);
-    queue.shift();
-    if (queue.length === 0) {
-      await player.stopTrack().catch(() => {});
-      return interaction.editReply("⏭️ skipped. the queue is empty now.");
-    }
-    await playNext(player, guildId);
-    return interaction.editReply("⏭️ skipped.");
+    if (queue.length === 0) return interaction.editReply({ embeds: [errorNotice(`${E.error} queue is empty.`)] });
+    const hadNext = queue.length > 1;
+    await advanceQueue(player, guildId, null, { natural: false, failed: false, guard: false, stopWhenEmpty: true, refresh: false });
+    refreshStoredPanel(client, guildId).catch(() => {});
+    return interaction.editReply({ embeds: [noticeEmbed(`${E.skip} skipped.${hadNext ? "" : " the queue is empty now."}`)] });
   }
 
   if (sub === "stop") {
-    queues.delete(guildId);
-    markers.delete(guildId);
-    clearEndWatcher(guildId);
-    await client.shoukaku.leaveVoiceChannel(guildId).catch(() => {});
-    return interaction.editReply("⏹️ stopped and left the voice channel.");
+    await stopAndLeave(client, guildId);
+    return interaction.editReply({ embeds: [noticeEmbed(`${E.stop} stopped and left the voice channel.`)] });
   }
 
   if (sub === "queue") {
-    if (queue.length === 0) return interaction.editReply("📭 queue is empty.");
-    const list = queue.slice(0, 10).map((t, i) => `**${i + 1}.** [${t.info.title}](${t.info.uri})`).join("\n");
-    const more = queue.length > 10 ? `\n…and **${queue.length - 10}** more` : "";
-    return interaction.editReply({ embeds: [new EmbedBuilder().setColor(COLOR).setTitle("🎶 Current Queue").setDescription(list + more)] });
+    return interaction.editReply({ embeds: [buildQueueEmbed(guildId)] });
   }
 
   if (sub === "nowplaying") {
     const current = queue[0] || (player.track ? { info: null } : null);
-    if (!current || !current.info) return interaction.editReply("❌ nothing is playing.");
-    return interaction.editReply({ embeds: [
-      new EmbedBuilder().setColor(COLOR).setTitle("🎧 Now Playing")
-        .setDescription(`[${current.info.title}](${current.info.uri})\nby **${current.info.author}**`)
-        .addFields({ name: "Length", value: formatTime(current.info.length), inline: true })
-    ]});
+    if (!current || !current.info) return interaction.editReply({ embeds: [errorNotice(`${E.error} nothing is playing.`)] });
+    return interaction.editReply({
+      embeds: [buildPanelEmbed(client, guildId, `${E.voice} Now Playing`)],
+      components: buildPanelRows(client, guildId),
+    });
   }
 
   if (sub === "pause") {
     await player.setPaused(true);
-    return interaction.editReply("⏸️ paused.");
+    refreshStoredPanel(client, guildId).catch(() => {});
+    return interaction.editReply(`${E.pause} paused.`);
   }
 
   if (sub === "resume") {
     await player.setPaused(false);
-    return interaction.editReply("▶️ resumed.");
+    refreshStoredPanel(client, guildId).catch(() => {});
+    return interaction.editReply(`${E.resume} resumed.`);
   }
 
   if (sub === "volume") {
     const vol = interaction.options.getInteger("percent");
+    volumes.set(guildId, vol);
     await player.setGlobalVolume(vol * 10);
-    return interaction.editReply(`🔊 volume set to **${vol}%**.`);
+    refreshStoredPanel(client, guildId).catch(() => {});
+    return interaction.editReply(`${E.voice} volume set to **${vol}%**.`);
   }
 
   if (sub === "leave") {
-    queues.delete(guildId);
-    markers.delete(guildId);
-    clearEndWatcher(guildId);
-    await client.shoukaku.leaveVoiceChannel(guildId).catch(() => {});
-    return interaction.editReply("👋 left the voice channel.");
+    await stopAndLeave(client, guildId);
+    return interaction.editReply(`${E.stop} left the voice channel.`);
   }
 }

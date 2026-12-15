@@ -959,6 +959,18 @@ await pgClient.query(`
 console.log("✅ ticket_pending table ready");
 
 await pgClient.query(`
+  CREATE TABLE IF NOT EXISTS music_settings (
+    guild_id TEXT PRIMARY KEY,
+    dj_enabled BOOLEAN DEFAULT FALSE,
+    dj_role_id TEXT,
+    panel_channel_id TEXT,
+    panel_message_id TEXT,
+    updated_at TIMESTAMP DEFAULT NOW()
+  )
+`);
+console.log("✅ music_settings table ready");
+
+await pgClient.query(`
   CREATE TABLE IF NOT EXISTS feedback (
     id SERIAL PRIMARY KEY,
     user_id BIGINT NOT NULL,
