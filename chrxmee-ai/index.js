@@ -924,6 +924,40 @@ await pgClient.query(`
 `);
 console.log("✅ ticket_channels table ready");
 
+await pgClient.query(`ALTER TABLE ticket_categories ADD COLUMN IF NOT EXISTS description TEXT`);
+await pgClient.query(`ALTER TABLE ticket_categories ADD COLUMN IF NOT EXISTS emoji TEXT`);
+await pgClient.query(`ALTER TABLE ticket_categories ADD COLUMN IF NOT EXISTS form_title TEXT`);
+await pgClient.query(`ALTER TABLE ticket_channels ADD COLUMN IF NOT EXISTS answers JSONB DEFAULT '[]'::jsonb`);
+await pgClient.query(`ALTER TABLE ticket_channels ADD COLUMN IF NOT EXISTS closed_by TEXT`);
+await pgClient.query(`ALTER TABLE ticket_channels ADD COLUMN IF NOT EXISTS closed_at TIMESTAMP`);
+console.log("✅ ticket columns ready");
+
+await pgClient.query(`
+  CREATE TABLE IF NOT EXISTS ticket_panels (
+    guild_id TEXT PRIMARY KEY,
+    channel_id TEXT,
+    message_id TEXT,
+    title TEXT,
+    description TEXT,
+    placeholder TEXT,
+    color TEXT DEFAULT '7c7ce0',
+    updated_at TIMESTAMP DEFAULT NOW()
+  )
+`);
+console.log("✅ ticket_panels table ready");
+
+await pgClient.query(`
+  CREATE TABLE IF NOT EXISTS ticket_pending (
+    token TEXT PRIMARY KEY,
+    guild_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    category_id TEXT NOT NULL,
+    answers JSONB DEFAULT '[]'::jsonb,
+    created_at TIMESTAMP DEFAULT NOW()
+  )
+`);
+console.log("✅ ticket_pending table ready");
+
 await pgClient.query(`
   CREATE TABLE IF NOT EXISTS feedback (
     id SERIAL PRIMARY KEY,

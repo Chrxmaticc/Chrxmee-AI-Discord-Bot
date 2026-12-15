@@ -1,17 +1,14 @@
+const crypto = require("crypto");
 const {
   SlashCommandBuilder,
   EmbedBuilder,
   PermissionFlagsBits,
   ChannelType,
   ActionRowBuilder,
-  ButtonBuilder,
-  ButtonStyle,
   StringSelectMenuBuilder,
-  ModalBuilder,
-  TextInputBuilder,
-  TextInputStyle,
-  AttachmentBuilder,
 } = require("discord.js");
+
+const tickets = require("../cogs/tickets");
 
 const E = {
   success: "<:Verified_Icon:1527194184841167010>",
@@ -26,17 +23,29 @@ const E = {
   unlock: "<:unlock:1530377714995826831>",
 };
 
-const PRIORITIES = {
-  low: "🟢 low",
-  medium: "🟡 medium",
-  high: "🟠 high",
-  urgent: "🔴 urgent",
-};
+const COLOR = 0x7c7ce0;
+
+function categoryEditOptions(sub) {
+  return sub
+    .addStringOption(opt => opt.setName("category_id").setDescription("category id (run /ticket category list)").setRequired(true))
+    .addStringOption(opt => opt.setName("name").setDescription("new category name").setRequired(false))
+    .addChannelOption(opt => opt.setName("parent").setDescription("new parent category").setRequired(false))
+    .addRoleOption(opt => opt.setName("support_role").setDescription("new support role").setRequired(false))
+    .addStringOption(opt => opt.setName("welcome_message").setDescription("welcome message: {mention} {user} {server} {category} {priority} {answers}").setRequired(false))
+    .addBooleanOption(opt => opt.setName("welcome_type").setDescription("true for embed, false for text").setRequired(false))
+    .addStringOption(opt => opt.setName("ping_message").setDescription("ping message: {role} {mention} {user} {server}").setRequired(false))
+    .addBooleanOption(opt => opt.setName("ping_type").setDescription("true for embed, false for text").setRequired(false))
+    .addStringOption(opt => opt.setName("questions").setDescription("comma-separated form questions (max 5, empty clears them)").setRequired(false))
+    .addStringOption(opt => opt.setName("description").setDescription("short text shown in the category picker").setRequired(false))
+    .addStringOption(opt => opt.setName("emoji").setDescription("emoji shown next to the category").setRequired(false))
+    .addStringOption(opt => opt.setName("form_title").setDescription("title of the ticket form").setRequired(false));
+}
 
 module.exports = {
   data: new SlashCommandBuilder()
     .setName("ticket")
     .setDescription("manage support tickets")
+    .setDMPermission(false)
     .addSubcommand(sub => sub.setName("setup").setDescription("(admin) initial ticket system setup")
       .addChannelOption(opt => opt.setName("log_channel").setDescription("channel for ticket logs").setRequired(true))
       .addBooleanOption(opt => opt.setName("enabled").setDescription("enable tickets").setRequired(false))
@@ -44,26 +53,47 @@ module.exports = {
       .addBooleanOption(opt => opt.setName("rating_enabled").setDescription("enable rating after close").setRequired(false))
       .addBooleanOption(opt => opt.setName("transcript_enabled").setDescription("save transcripts").setRequired(false))
     )
-    .addSubcommandGroup(group => group.setName("category").setDescription("manage ticket categories")
-      .addSubcommand(sub => sub.setName("add").setDescription("add a category")
+    .addSubcommandGroup(group => group.setName("category").setDescription("manage ticket categories and forms")
+      .addSubcommand(sub => sub.setName("add").setDescription("add a category with a custom form")
         .addStringOption(opt => opt.setName("name").setDescription("category name").setRequired(true))
         .addChannelOption(opt => opt.setName("parent").setDescription("parent category").setRequired(true))
         .addRoleOption(opt => opt.setName("support_role").setDescription("support role for this category").setRequired(true))
-        .addStringOption(opt => opt.setName("welcome_message").setDescription("welcome message with {mention}, {user}, {server}").setRequired(false))
+        .addStringOption(opt => opt.setName("welcome_message").setDescription("welcome message: {mention} {user} {server} {category} {priority} {answers}").setRequired(false))
         .addBooleanOption(opt => opt.setName("welcome_type").setDescription("true for embed, false for text").setRequired(false))
-        .addStringOption(opt => opt.setName("ping_message").setDescription("ping message with {role}, {mention}").setRequired(false))
+        .addStringOption(opt => opt.setName("ping_message").setDescription("ping message: {role} {mention} {user} {server}").setRequired(false))
         .addBooleanOption(opt => opt.setName("ping_type").setDescription("true for embed, false for text").setRequired(false))
-        .addStringOption(opt => opt.setName("questions").setDescription("comma-separated list of pre-open questions").setRequired(false))
+        .addStringOption(opt => opt.setName("questions").setDescription("comma-separated form questions (max 5)").setRequired(false))
+        .addStringOption(opt => opt.setName("description").setDescription("short text shown in the category picker").setRequired(false))
+        .addStringOption(opt => opt.setName("emoji").setDescription("emoji shown next to the category").setRequired(false))
+        .addStringOption(opt => opt.setName("form_title").setDescription("title of the ticket form").setRequired(false))
       )
+      .addSubcommand(sub => categoryEditOptions(sub.setName("edit").setDescription("edit a category or its custom form")))
       .addSubcommand(sub => sub.setName("remove").setDescription("remove a category")
-        .addStringOption(opt => opt.setName("category_id").setDescription("category id (run /ticket categories)").setRequired(true))
+        .addStringOption(opt => opt.setName("category_id").setDescription("category id (run /ticket category list)").setRequired(true))
       )
       .addSubcommand(sub => sub.setName("list").setDescription("list all categories"))
     )
+    .addSubcommand(sub => sub.setName("panel").setDescription("(admin) post or update the clickable ticket panel")
+      .addChannelOption(opt => opt.setName("channel").setDescription("channel for the panel").setRequired(true))
+      .addStringOption(opt => opt.setName("title").setDescription("panel title").setRequired(false))
+      .addStringOption(opt => opt.setName("description").setDescription("panel description").setRequired(false))
+      .addStringOption(opt => opt.setName("placeholder").setDescription("text shown in the category picker").setRequired(false))
+      .addStringOption(opt => opt.setName("color").setDescription("hex color like 7c7ce0").setRequired(false))
+    )
     .addSubcommand(sub => sub.setName("open").setDescription("open a ticket"))
-    .addSubcommand(sub => sub.setName("close").setDescription("close a ticket (in ticket channel)"))
+    .addSubcommand(sub => sub.setName("close").setDescription("close the ticket in this channel"))
     .addSubcommand(sub => sub.setName("claim").setDescription("(support) claim this ticket"))
     .addSubcommand(sub => sub.setName("unclaim").setDescription("(support) unclaim this ticket"))
+    .addSubcommand(sub => sub.setName("priority").setDescription("(support) set this ticket's priority")
+      .addStringOption(opt => opt.setName("level").setDescription("new priority").setRequired(true)
+        .addChoices(
+          { name: "low", value: "low" },
+          { name: "medium", value: "medium" },
+          { name: "high", value: "high" },
+          { name: "urgent", value: "urgent" },
+        )
+      )
+    )
     .addSubcommand(sub => sub.setName("add").setDescription("add a user to this ticket")
       .addUserOption(opt => opt.setName("user").setDescription("user to add").setRequired(true))
     )
@@ -78,361 +108,408 @@ module.exports = {
       .addChannelOption(opt => opt.setName("channel").setDescription("ticket channel").setRequired(true))
     ),
   async execute(interaction, client) {
-    const isButtonSim = interaction.isButton && interaction.isButton();
-    if (!isButtonSim) {
-      try { await interaction.deferReply({ ephemeral: true }); } catch { try { await interaction.deferReply(); } catch {} }
-    }
-
     const pool = client.pool;
     const sub = interaction.options.getSubcommand();
     const group = interaction.options.getSubcommandGroup(false);
     const guild = interaction.guild;
     const member = interaction.member;
 
-    const sendEmbed = async (title, description, color = 0x7c7ce0, ephemeral = true) => {
-      const embed = new EmbedBuilder().setColor(color).setTitle(title).setDescription(description);
-      return interaction.editReply({ embeds: [embed], ephemeral }).catch(() => interaction.followUp({ embeds: [embed], ephemeral }));
-    };
+    const isAdmin = member?.permissions?.has(PermissionFlagsBits.Administrator);
 
-    const getSettings = async () => {
-      const res = await pool.query(`SELECT * FROM ticket_settings WHERE guild_id = $1`, [guild.id]);
-      return res.rows[0] || null;
-    };
+    const embedReply = (title, description, color = COLOR) =>
+      interaction.reply({
+        embeds: [new EmbedBuilder().setColor(color).setTitle(title).setDescription(description)],
+        ephemeral: true,
+      }).catch(() => {});
 
-    const getCategory = async (categoryId) => {
-      const res = await pool.query(`SELECT * FROM ticket_categories WHERE guild_id = $1 AND category_id = $2`, [guild.id, categoryId]);
-      return res.rows[0] || null;
-    };
-
-    // ── SETUP ─────────────────────────────────────────────
-    if (sub === "setup") {
-      if (!member.permissions.has(PermissionFlagsBits.Administrator)) {
-        return sendEmbed(`${E.error} admin only`, `${E.angry} you need administrator permission.`, 0xff0000);
-      }
-      const logChannel = interaction.options.getChannel("log_channel");
-      const enabled = interaction.options.getBoolean("enabled") ?? true;
-      const autoCloseHours = interaction.options.getInteger("auto_close_hours") ?? 24;
-      const ratingEnabled = interaction.options.getBoolean("rating_enabled") ?? true;
-      const transcriptEnabled = interaction.options.getBoolean("transcript_enabled") ?? true;
-
-      await pool.query(
-        `INSERT INTO ticket_settings (guild_id, log_channel_id, enabled, auto_close_hours, rating_enabled, transcript_enabled)
-         VALUES ($1,$2,$3,$4,$5,$6)
-         ON CONFLICT (guild_id) DO UPDATE SET log_channel_id=$2, enabled=$3, auto_close_hours=$4, rating_enabled=$5, transcript_enabled=$6`,
-        [guild.id, logChannel.id, enabled, autoCloseHours, ratingEnabled, transcriptEnabled]
-      );
-      return sendEmbed(`${E.settings} ticket system configured`, `${E.success} settings saved.\nlog: ${logChannel}\nauto-close: ${autoCloseHours}h\nrating: ${ratingEnabled}\ntranscripts: ${transcriptEnabled}`);
-    }
-
-    // ── CATEGORY MANAGEMENT ──────────────────────────────
-    if (group === "category") {
-      if (!member.permissions.has(PermissionFlagsBits.Administrator)) {
-        return sendEmbed(`${E.error} admin only`, `${E.angry} you need administrator permission.`, 0xff0000);
-      }
-
-      if (sub === "add") {
-        const name = interaction.options.getString("name").toLowerCase();
-        const parent = interaction.options.getChannel("parent");
-        const supportRole = interaction.options.getRole("support_role");
-        const welcomeMessage = interaction.options.getString("welcome_message") || "welcome to your ticket, {mention}. support will be with you shortly.";
-        const welcomeType = interaction.options.getBoolean("welcome_type") ?? true;
-        const pingMessage = interaction.options.getString("ping_message") || "ayo the staff is needed wake tf up {role}";
-        const pingType = interaction.options.getBoolean("ping_type") ?? false;
-        const questions = interaction.options.getString("questions") || "";
-
-        const questionsArray = questions.split(",").map(q => q.trim()).filter(q => q.length > 0);
-
-        const categoryId = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
-
-        await pool.query(
-          `INSERT INTO ticket_categories (guild_id, category_id, name, support_role_id, parent_id, welcome_message, welcome_type, ping_message, ping_type, questions)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
-          [guild.id, categoryId, name, supportRole.id, parent.id, welcomeMessage, welcomeType, pingMessage, pingType, JSON.stringify(questionsArray)]
-        );
-
-        return sendEmbed(`${E.success} category added`, `${E.agree} created category **${name}**.`);
-      }
-
-      if (sub === "remove") {
-        const categoryId = interaction.options.getString("category_id");
-        const result = await pool.query(`DELETE FROM ticket_categories WHERE guild_id = $1 AND category_id = $2 RETURNING *`, [guild.id, categoryId]);
-        if (result.rows.length === 0) return sendEmbed(`${E.error} not found`, `${E.angry} category not found.`, 0xff0000);
-        return sendEmbed(`${E.success} category removed`, `${E.agree} deleted.`);
-      }
-
-      if (sub === "list") {
-        const res = await pool.query(`SELECT * FROM ticket_categories WHERE guild_id = $1 ORDER BY name`, [guild.id]);
-        if (!res.rows.length) return sendEmbed(`${E.error} no categories`, `${E.angry} none configured.`, 0xff0000);
-        const lines = res.rows.map(r => `**${r.name}** (id: ${r.category_id})\nparent: <#${r.parent_id}>\nsupport: <@&${r.support_role_id}>\nquestions: ${r.questions.length ? r.questions.map((q,i)=>`${i+1}. ${q}`).join(' | ') : 'none'}`);
-        return sendEmbed(`${E.ticket} ticket categories`, lines.join('\n\n'), 0x7c7ce0, false);
-      }
-    }
-
-    // ── OPEN ─────────────────────────────────────────────
+    // /ticket open must not be deferred so it can show a modal.
     if (sub === "open") {
-      const settings = await getSettings();
-      if (!settings || !settings.enabled) return sendEmbed(`${E.error} disabled`, `${E.angry} tickets disabled.`, 0xff0000);
-
-      const categoriesRes = await pool.query(`SELECT * FROM ticket_categories WHERE guild_id = $1`, [guild.id]);
-      if (!categoriesRes.rows.length) return sendEmbed(`${E.error} no categories`, `${E.angry} ask admin to add categories.`, 0xff0000);
+      const settings = await tickets.getSettings(pool, guild.id);
+      if (!settings || !settings.enabled) {
+        return embedReply(`${E.error} disabled`, `${E.angry} tickets are disabled in this server.`, 0xff0000);
+      }
+      const categories = await tickets.getCategories(pool, guild.id);
+      if (!categories.length) {
+        return embedReply(`${E.error} no categories`, `${E.angry} ask an admin to add ticket categories first.`, 0xff0000);
+      }
+      if (categories.length === 1) {
+        return tickets.beginTicketFlow(interaction, client, categories[0], settings);
+      }
 
       const select = new StringSelectMenuBuilder()
         .setCustomId("ticket_open_cat")
         .setPlaceholder("select a category")
-        .addOptions(categoriesRes.rows.map(c => ({ label: c.name, value: c.category_id })));
-
+        .addOptions(categories.slice(0, 25).map(tickets.buildCategoryOption));
       const row = new ActionRowBuilder().addComponents(select);
-      const catMsg = await interaction.editReply({ content: `${E.ticket} select a category to open a ticket:`, components: [row] }).catch(() => null);
+      const catMsg = await interaction.reply({
+        content: `${E.ticket} select a category to open a ticket:`,
+        components: [row],
+        ephemeral: true,
+        fetchReply: true,
+      }).catch(() => null);
       if (!catMsg) return;
 
-      const collector = catMsg.createMessageComponentCollector({ time: 60000, max: 1 });
-      collector.on("collect", async (selectInteraction) => {
-        // Defer the select interaction before any async work
-        await selectInteraction.deferUpdate().catch(() => {});
-
-        if (selectInteraction.user.id !== interaction.user.id) {
-          return selectInteraction.followUp({ content: `${E.error} not yours!`, ephemeral: true });
-        }
-        const categoryId = selectInteraction.values[0];
-        const category = await getCategory(categoryId);
-        if (!category) return selectInteraction.followUp({ content: `${E.error} category invalid`, ephemeral: true });
-
-        const existing = await pool.query(
-          `SELECT channel_id FROM ticket_channels WHERE guild_id=$1 AND user_id=$2 AND category_id=$3 AND status='open'`,
-          [guild.id, member.id, categoryId]
-        );
-        if (existing.rows.length > 0) {
-          return selectInteraction.followUp({ content: `${E.error} already open`, ephemeral: true });
-        }
-
-        const questions = Array.isArray(category.questions) ? category.questions : (JSON.parse(category.questions || '[]'));
-        if (questions.length > 0) {
-          const modal = new ModalBuilder()
-            .setCustomId(`ticket_modal_${categoryId}`)
-            .setTitle("ticket questions");
-
-          const textInputs = questions.map((q, i) =>
-            new TextInputBuilder()
-              .setCustomId(`q_${i}`)
-              .setLabel(q.slice(0, 45))
-              .setStyle(TextInputStyle.Paragraph)
-              .setRequired(true)
-              .setMaxLength(500)
-          );
-
-          const rows = textInputs.slice(0, 5).map(input => new ActionRowBuilder().addComponents(input));
-          modal.addComponents(...rows);
-          await selectInteraction.showModal(modal);
-          return;
-        }
-
-        // No questions, create immediately
-        await createTicket(selectInteraction, category, settings, client);
+      const collector = catMsg.createMessageComponentCollector({
+        time: 60000,
+        max: 1,
+        filter: (i) => i.user.id === interaction.user.id,
       });
-
+      collector.on("collect", async (selectInteraction) => {
+        if (selectInteraction.user.id !== interaction.user.id) {
+          return selectInteraction.reply({ content: `${E.error} that menu is not yours.`, ephemeral: true }).catch(() => {});
+        }
+        const category = categories.find(c => String(c.category_id) === String(selectInteraction.values[0]));
+        if (!category) {
+          return selectInteraction.reply({ content: `${E.error} category not found.`, ephemeral: true }).catch(() => {});
+        }
+        try {
+          await tickets.beginTicketFlow(selectInteraction, client, category, settings);
+        } catch (err) {
+          console.error("[ticket] open flow failed:", err);
+          await selectInteraction.reply({ content: `${E.error} something went wrong. try again.`, ephemeral: true }).catch(() => {});
+        }
+      });
       collector.on("end", () => { catMsg.edit({ components: [] }).catch(() => {}); });
       return;
     }
 
-    async function createTicket(interaction, category, settings, client) {
-      const pool = client.pool;
-      const guild = interaction.guild;
-      const member = interaction.member || interaction.user;
+    try { await interaction.deferReply({ ephemeral: true }); }
+    catch { try { await interaction.deferReply(); } catch {} }
 
-      // Priority selection
-      const prioritySelect = new StringSelectMenuBuilder()
-        .setCustomId("ticket_priority")
-        .setPlaceholder("select priority")
-        .addOptions(Object.entries(PRIORITIES).map(([value, label]) => ({ label, value })));
+    const sendEmbed = async (title, description, color = COLOR, ephemeral = true) => {
+      const embed = new EmbedBuilder().setColor(color).setTitle(title).setDescription(description);
+      return interaction.editReply({ embeds: [embed], ephemeral })
+        .catch(() => interaction.followUp({ embeds: [embed], ephemeral }).catch(() => {}));
+    };
 
-      const priorityRow = new ActionRowBuilder().addComponents(prioritySelect);
-      // Use followUp because interaction was deferred with deferUpdate
-      const priorityMsg = await interaction.followUp({ content: `${E.ticket} select priority:`, components: [priorityRow], ephemeral: true }).catch(() => null);
-      if (!priorityMsg) return;
+    const getSettings = () => tickets.getSettings(pool, guild.id);
+    const getCategory = (categoryId) => tickets.getCategory(pool, guild.id, categoryId);
+    const getTicket = () => tickets.getTicketByChannel(pool, guild.id, interaction.channelId);
 
-      const priorityCollector = priorityMsg.createMessageComponentCollector({ time: 60000, max: 1 });
-      priorityCollector.on("collect", async (pInteraction) => {
-        await pInteraction.deferUpdate().catch(() => {});
-        const priority = pInteraction.values[0];
-        
-        const channelName = `${priority}-${member.user.username.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 20)}`;
-        const ticketChannel = await guild.channels.create({
-          name: channelName,
-          type: ChannelType.GuildText,
-          parent: category.parent_id,
-          permissionOverwrites: [
-            { id: guild.roles.everyone, deny: [PermissionFlagsBits.ViewChannel] },
-            { id: member.id, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages] },
-            { id: category.support_role_id, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages] },
-          ],
-          reason: "chromed ticket",
+    // ── SETUP ─────────────────────────────────────────────
+    if (sub === "setup") {
+      if (!isAdmin) return sendEmbed(`${E.error} admin only`, `${E.angry} you need administrator permission.`, 0xff0000);
+      const logChannel = interaction.options.getChannel("log_channel");
+      if (logChannel.type !== ChannelType.GuildText) {
+        return sendEmbed(`${E.error} bad log channel`, `${E.angry} pick a normal text channel for logs.`, 0xff0000);
+      }
+      const enabled = interaction.options.getBoolean("enabled") ?? true;
+      const autoCloseHours = interaction.options.getInteger("auto_close_hours") ?? 24;
+      const ratingEnabled = interaction.options.getBoolean("rating_enabled") ?? true;
+      const transcriptEnabled = interaction.options.getBoolean("transcript_enabled") ?? true;
+      await pool.query(
+        `INSERT INTO ticket_settings (guild_id, enabled, log_channel_id, auto_close_hours, rating_enabled, transcript_enabled)
+         VALUES ($1,$2,$3,$4,$5,$6)
+         ON CONFLICT (guild_id) DO UPDATE SET
+           enabled = EXCLUDED.enabled,
+           log_channel_id = EXCLUDED.log_channel_id,
+           auto_close_hours = EXCLUDED.auto_close_hours,
+           rating_enabled = EXCLUDED.rating_enabled,
+           transcript_enabled = EXCLUDED.transcript_enabled`,
+        [guild.id, enabled, logChannel.id, autoCloseHours, ratingEnabled, transcriptEnabled]
+      );
+      return sendEmbed(
+        `${E.success} tickets set up`,
+        `tickets are **${enabled ? "enabled" : "disabled"}**.\nlog channel: <#${logChannel.id}>\nauto-close: **${autoCloseHours}h**\nrating: **${ratingEnabled ? "on" : "off"}**\ntranscripts: **${transcriptEnabled ? "on" : "off"}**\n\nnext: add categories, then post the panel with \`/ticket panel\`.`
+      );
+    }
+
+    // ── PANEL ─────────────────────────────────────────────
+    if (sub === "panel") {
+      if (!isAdmin) return sendEmbed(`${E.error} admin only`, `${E.angry} you need administrator permission.`, 0xff0000);
+      const settings = await getSettings();
+      if (!settings) return sendEmbed(`${E.error} not set up`, `${E.angry} run \`/ticket setup\` first.`, 0xff0000);
+      const categories = await tickets.getCategories(pool, guild.id);
+      if (!categories.length) return sendEmbed(`${E.error} no categories`, `${E.angry} add one with \`/ticket category add\` first.`, 0xff0000);
+
+      const channel = interaction.options.getChannel("channel");
+      if (channel.type !== ChannelType.GuildText) {
+        return sendEmbed(`${E.error} bad channel`, `${E.angry} pick a normal text channel for the panel.`, 0xff0000);
+      }
+      const colorRaw = interaction.options.getString("color");
+      if (colorRaw && !/^#?[0-9a-fA-F]{6}$/.test(colorRaw.trim())) {
+        return sendEmbed(`${E.error} bad color`, `${E.angry} color must be a 6-digit hex code like \`7c7ce0\`.`, 0xff0000);
+      }
+      try {
+        const { message, updated } = await tickets.postOrUpdatePanel(client, guild, channel, {
+          title: (interaction.options.getString("title") || "").trim() || undefined,
+          description: (interaction.options.getString("description") || "").trim() || undefined,
+          placeholder: (interaction.options.getString("placeholder") || "").trim() || undefined,
+          color: colorRaw ? colorRaw.trim().replace("#", "") : undefined,
         });
+        return sendEmbed(
+          `${E.ticket} ticket panel`,
+          `${updated ? "updated" : "posted"} the ticket panel in <#${message.channelId}>.\n[open panel](${message.url})`
+        );
+      } catch (err) {
+        console.error("[ticket] panel error:", err);
+        return sendEmbed(`${E.error} panel failed`, `i could not post the panel there. check my permissions.\n\`${String(err.message || err).slice(0, 200)}\``, 0xff0000);
+      }
+    }
+
+    // ── CATEGORY ──────────────────────────────────────────
+    if (group === "category") {
+      if (!isAdmin) return sendEmbed(`${E.error} admin only`, `${E.angry} you need administrator permission.`, 0xff0000);
+
+      if (sub === "add") {
+        const name = interaction.options.getString("name").trim();
+        if (!name) return sendEmbed(`${E.error} bad name`, `${E.angry} category name cannot be empty.`, 0xff0000);
+        const parent = interaction.options.getChannel("parent");
+        if (parent.type !== ChannelType.GuildCategory) {
+          return sendEmbed(`${E.error} bad parent`, `${E.angry} pick a server category for the ticket channels.`, 0xff0000);
+        }
+        const supportRole = interaction.options.getRole("support_role");
+        if (supportRole.id === guild.roles.everyone.id) {
+          return sendEmbed(`${E.error} bad role`, `${E.angry} pick a real support role, not @everyone.`, 0xff0000);
+        }
+        const questions = tickets.parseQuestions(interaction.options.getString("questions") || "");
+        const rawQuestions = interaction.options.getString("questions") || "";
+        const welcomeMessage = (interaction.options.getString("welcome_message") || "welcome to your ticket, {mention}. support will be with you shortly.").trim()
+          || "welcome to your ticket, {mention}. support will be with you shortly.";
+        const welcomeType = interaction.options.getBoolean("welcome_type") ?? true;
+        const pingMessage = (interaction.options.getString("ping_message") || "ayo the staff is needed wake tf up {role}").trim()
+          || "ayo the staff is needed wake tf up {role}";
+        const pingType = interaction.options.getBoolean("ping_type") ?? false;
+        const description = (interaction.options.getString("description") || "").trim() || null;
+        const emoji = (interaction.options.getString("emoji") || "").trim() || null;
+        const formTitle = (interaction.options.getString("form_title") || "").trim() || null;
+        const categoryId = `ticket_${crypto.randomBytes(3).toString("hex")}`;
 
         await pool.query(
-          `INSERT INTO ticket_channels (guild_id, channel_id, user_id, category_id, priority) VALUES ($1,$2,$3,$4,$5)`,
-          [guild.id, ticketChannel.id, member.id, category.category_id, priority]
-        );
-
-        let welcomeContent;
-        if (category.welcome_type) {
-          const embed = new EmbedBuilder()
-            .setColor(0x7c7ce0)
-            .setTitle(`ticket opened`)
-            .setDescription(category.welcome_message.replace("{mention}", `<@${member.id}>`).replace("{user}", member.user.username).replace("{server}", guild.name))
-            .addFields({ name: "priority", value: PRIORITIES[priority], inline: true })
-            .setFooter({ text: "use /ticket close when done" });
-          welcomeContent = { embeds: [embed] };
-        } else {
-          welcomeContent = { content: category.welcome_message.replace("{mention}", `<@${member.id}>`).replace("{user}", member.user.username).replace("{server}", guild.name) };
-        }
-
-        const closeButtonRow = new ActionRowBuilder().addComponents(
-          new ButtonBuilder().setCustomId("ticket_close").setLabel("close").setStyle(ButtonStyle.Danger),
-          new ButtonBuilder().setCustomId("ticket_claim").setLabel("claim").setStyle(ButtonStyle.Primary)
-        );
-
-        await ticketChannel.send({ ...welcomeContent, components: [closeButtonRow] });
-
-        let pingContent;
-        if (category.ping_type) {
-          const pingEmbed = new EmbedBuilder()
-            .setColor(0xFFA500)
-            .setDescription(category.ping_message.replace("{role}", `<@&${category.support_role_id}>`).replace("{mention}", `<@${member.id}>`));
-          pingContent = { embeds: [pingEmbed] };
-        } else {
-          pingContent = { content: category.ping_message.replace("{role}", `<@&${category.support_role_id}>`).replace("{mention}", `<@${member.id}>`) };
-        }
-        await ticketChannel.send(pingContent).catch(() => {});
-
-        const logChannel = guild.channels.cache.get(settings.log_channel_id);
-        if (logChannel) {
-          const logEmbed = new EmbedBuilder()
-            .setColor(0x7c7ce0)
-            .setTitle("ticket opened")
-            .addFields(
-              { name: "ticket", value: `<#${ticketChannel.id}>`, inline: true },
-              { name: "category", value: category.name, inline: true },
-              { name: "priority", value: PRIORITIES[priority], inline: true },
-              { name: "opened by", value: `<@${member.id}>`, inline: true }
-            )
-            .setTimestamp();
-          await logChannel.send({ embeds: [logEmbed] }).catch(() => {});
-        }
-      });
-
-      priorityCollector.on("end", () => { priorityMsg.edit({ components: [] }).catch(() => {}); });
-    }
-
-    // ── CLOSE ────────────────────────────────────────────
-    if (sub === "close") {
-      const channelId = interaction.channelId;
-      const ticket = await pool.query(`SELECT * FROM ticket_channels WHERE channel_id=$1 AND guild_id=$2 AND status='open'`, [channelId, guild.id]);
-      if (!ticket.rows[0]) return sendEmbed(`${E.error} not a ticket`, `${E.angry} this isn't an open ticket.`, 0xff0000);
-
-      const settings = await getSettings();
-      const logChannel = guild.channels.cache.get(settings?.log_channel_id);
-      if (logChannel) {
-        const logEmbed = new EmbedBuilder()
-          .setColor(0xff0000)
-          .setTitle("ticket closed")
-          .addFields(
-            { name: "ticket", value: `<#${channelId}>`, inline: true },
-            { name: "opened by", value: `<@${ticket.rows[0].user_id}>`, inline: true },
-            { name: "closed by", value: `<@${member.id}>`, inline: true }
-          )
-          .setTimestamp();
-        await logChannel.send({ embeds: [logEmbed] }).catch(() => {});
-      }
-
-      if (settings?.rating_enabled) {
-        const ratingMsg = await interaction.channel.send({
-          content: `${E.ai} please rate your experience:`,
-          components: [
-            new ActionRowBuilder().addComponents(
-              [1,2,3,4,5].map(n =>
-                new ButtonBuilder()
-                  .setCustomId(`ticket_rate_${n}`)
-                  .setLabel(`${n}⭐`)
-                  .setStyle(ButtonStyle.Secondary)
-              )
-            )
+          `INSERT INTO ticket_categories
+            (guild_id, category_id, name, support_role_id, parent_id, welcome_message, welcome_type, ping_message, ping_type, questions, description, emoji, form_title)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11,$12,$13)`,
+          [
+            guild.id, categoryId, name, supportRole.id, parent.id, welcomeMessage,
+            welcomeType ? "embed" : "text", pingMessage, pingType ? "embed" : "text",
+            JSON.stringify(questions), description, emoji, formTitle,
           ]
-        });
-        const ratingCollector = ratingMsg.createMessageComponentCollector({ time: 60000, max: 1 });
-        ratingCollector.on("collect", async (btn) => {
-          const rating = parseInt(btn.customId.split("_").pop());
-          await pool.query(`UPDATE ticket_channels SET rating=$1 WHERE channel_id=$2`, [rating, channelId]);
-          await btn.reply({ content: `${E.success} thanks for rating!`, ephemeral: true });
-        });
+        );
+        await tickets.refreshPanel(client, guild.id).catch(() => {});
+        const qNote = rawQuestions && tickets.parseQuestions(rawQuestions).length < rawQuestions.split(/[,\n]/).filter(q => q.trim()).length
+          ? "\nonly the first 5 questions are used."
+          : "";
+        return sendEmbed(
+          `${E.success} category added`,
+          `**${name}** (\`${categoryId}\`)\nquestions: **${questions.length}**${qNote}`
+        );
       }
 
-      await pool.query(`UPDATE ticket_channels SET status='closed' WHERE channel_id=$1`, [channelId]);
-      await interaction.channel.delete("ticket closed").catch(() => {});
+      if (sub === "edit") {
+        const categoryId = interaction.options.getString("category_id");
+        const existing = await getCategory(categoryId);
+        if (!existing) return sendEmbed(`${E.error} not found`, `${E.angry} no category with id \`${categoryId}\`.`, 0xff0000);
+
+        const sets = [];
+        const vals = [guild.id, categoryId];
+        const add = (column, value, cast = "") => {
+          vals.push(value);
+          sets.push(`${column} = $${vals.length}${cast}`);
+        };
+        const name = interaction.options.getString("name");
+        if (name !== null) {
+          if (!name.trim()) return sendEmbed(`${E.error} bad name`, `${E.angry} category name cannot be empty.`, 0xff0000);
+          add("name", name.trim());
+        }
+        const parent = interaction.options.getChannel("parent");
+        if (parent) {
+          if (parent.type !== ChannelType.GuildCategory) {
+            return sendEmbed(`${E.error} bad parent`, `${E.angry} pick a server category for the ticket channels.`, 0xff0000);
+          }
+          add("parent_id", parent.id);
+        }
+        const supportRole = interaction.options.getRole("support_role");
+        if (supportRole) {
+          if (supportRole.id === guild.roles.everyone.id) {
+            return sendEmbed(`${E.error} bad role`, `${E.angry} pick a real support role, not @everyone.`, 0xff0000);
+          }
+          add("support_role_id", supportRole.id);
+        }
+        const welcomeMessage = interaction.options.getString("welcome_message");
+        if (welcomeMessage !== null) add("welcome_message", welcomeMessage.trim() || null);
+        const welcomeType = interaction.options.getBoolean("welcome_type");
+        if (welcomeType !== null) add("welcome_type", welcomeType ? "embed" : "text");
+        const pingMessage = interaction.options.getString("ping_message");
+        if (pingMessage !== null) add("ping_message", pingMessage.trim() || null);
+        const pingType = interaction.options.getBoolean("ping_type");
+        if (pingType !== null) add("ping_type", pingType ? "embed" : "text");
+        const questions = interaction.options.getString("questions");
+        if (questions !== null) add("questions", JSON.stringify(tickets.parseQuestions(questions)), "::jsonb");
+        const description = interaction.options.getString("description");
+        if (description !== null) add("description", description.trim() || null);
+        const emoji = interaction.options.getString("emoji");
+        if (emoji !== null) add("emoji", emoji.trim() || null);
+        const formTitle = interaction.options.getString("form_title");
+        if (formTitle !== null) add("form_title", formTitle.trim() || null);
+
+        if (!sets.length) return sendEmbed(`${E.error} nothing to change`, `${E.angry} give me at least one option to update.`, 0xff0000);
+        await pool.query(
+          `UPDATE ticket_categories SET ${sets.join(", ")} WHERE guild_id = $1 AND category_id = $2`,
+          vals
+        );
+        await tickets.refreshPanel(client, guild.id).catch(() => {});
+        return sendEmbed(`${E.success} category updated`, `updated **${name || existing.name}** (\`${categoryId}\`).`);
+      }
+
+      if (sub === "remove") {
+        const categoryId = interaction.options.getString("category_id");
+        const res = await pool.query(
+          `DELETE FROM ticket_categories WHERE guild_id = $1 AND category_id = $2 RETURNING name`,
+          [guild.id, categoryId]
+        );
+        if (!res.rows.length) return sendEmbed(`${E.error} not found`, `${E.angry} no category with id \`${categoryId}\`.`, 0xff0000);
+        await tickets.refreshPanel(client, guild.id).catch(() => {});
+        return sendEmbed(`${E.success} category removed`, `removed **${res.rows[0].name}** (\`${categoryId}\`).`);
+      }
+
+      if (sub === "list") {
+        const categories = await tickets.getCategories(pool, guild.id);
+        if (!categories.length) return sendEmbed(`${E.error} no categories`, `${E.angry} add one with \`/ticket category add\`.`, 0xff0000);
+        const lines = categories.map(c => {
+          const questions = c.questions.length
+            ? c.questions.map((q, i) => `${i + 1}. ${q}`).join(" | ")
+            : "none";
+          return `**${c.emoji ? `${c.emoji} ` : ""}${c.name}** (\`${c.category_id}\`)\n`
+            + `${c.description ? `${c.description}\n` : ""}`
+            + `role: ${c.support_role_id ? `<@&${c.support_role_id}>` : "none"} | parent: ${c.parent_id ? `<#${c.parent_id}>` : "none"} | welcome: ${c.welcome_type ? "embed" : "text"} | ping: ${c.ping_type ? "embed" : "text"}\n`
+            + `form title: ${c.form_title || "default"} | questions: ${questions}`;
+        });
+        return sendEmbed(`${E.ticket} ticket categories`, lines.join("\n\n").slice(0, 4000), COLOR, false);
+      }
     }
 
-    // ── CLAIM ────────────────────────────────────────────
-    if (sub === "claim") {
-      const ticket = await pool.query(`SELECT * FROM ticket_channels WHERE channel_id=$1 AND guild_id=$2 AND status='open'`, [interaction.channelId, guild.id]);
-      if (!ticket.rows[0]) return sendEmbed(`${E.error} not a ticket`, `${E.angry} no open ticket.`, 0xff0000);
-      await pool.query(`UPDATE ticket_channels SET claimed_by=$1 WHERE channel_id=$2`, [member.id, interaction.channelId]);
-      return sendEmbed(`${E.success} claimed`, `${E.agree} ticket claimed by ${member}.`);
+    // ── CLOSE ─────────────────────────────────────────────
+    if (sub === "close") {
+      const ticket = await getTicket();
+      if (!ticket) return sendEmbed(`${E.error} not a ticket`, `${E.angry} this is not an open ticket.`, 0xff0000);
+      const category = await getCategory(ticket.category_id);
+      const settings = await getSettings();
+      const allowed = tickets.isStaff(member, category, guild, member?.permissions)
+        || String(ticket.user_id) === String(interaction.user.id);
+      if (!allowed) return sendEmbed(`${E.error} not allowed`, `${E.angry} only the ticket opener or staff can close this ticket.`, 0xff0000);
+      await interaction.editReply({ embeds: [new EmbedBuilder().setColor(0xff0000).setDescription("closing this ticket...")] }).catch(() => {});
+      return await tickets.closeTicket(client, guild, interaction.channel, ticket, settings, {
+        closedBy: member,
+        reason: "closed with /ticket close",
+      });
     }
 
-    // ── UNCLAIM ──────────────────────────────────────────
-    if (sub === "unclaim") {
-      const ticket = await pool.query(`SELECT * FROM ticket_channels WHERE channel_id=$1 AND guild_id=$2 AND status='open'`, [interaction.channelId, guild.id]);
-      if (!ticket.rows[0]) return sendEmbed(`${E.error} not a ticket`, `${E.angry} no open ticket.`, 0xff0000);
-      await pool.query(`UPDATE ticket_channels SET claimed_by=NULL WHERE channel_id=$1`, [interaction.channelId]);
+    // ── CLAIM / UNCLAIM ───────────────────────────────────
+    if (sub === "claim" || sub === "unclaim") {
+      const ticket = await getTicket();
+      if (!ticket) return sendEmbed(`${E.error} not a ticket`, `${E.angry} no open ticket here.`, 0xff0000);
+      const category = await getCategory(ticket.category_id);
+      if (!tickets.isStaff(member, category, guild, member?.permissions)) {
+        return sendEmbed(`${E.error} staff only`, `${E.angry} only staff can ${sub} tickets.`, 0xff0000);
+      }
+      if (sub === "claim") {
+        await pool.query(`UPDATE ticket_channels SET claimed_by = $1 WHERE channel_id = $2`, [member.id, interaction.channelId]);
+        await interaction.channel.send({ embeds: [new EmbedBuilder().setColor(COLOR).setDescription(`✅ ticket claimed by ${member}.`)] }).catch(() => {});
+        return sendEmbed(`${E.success} claimed`, `${E.agree} ticket claimed by ${member}.`);
+      }
+      await pool.query(`UPDATE ticket_channels SET claimed_by = NULL WHERE channel_id = $1`, [interaction.channelId]);
+      await interaction.channel.send({ embeds: [new EmbedBuilder().setColor(COLOR).setDescription(`↩️ ticket unclaimed by ${member}.`)] }).catch(() => {});
       return sendEmbed(`${E.success} unclaimed`, `${E.agree} ticket is unclaimed.`);
     }
 
-    // ── ADD/REMOVE ───────────────────────────────────────
-    if (sub === "add" || sub === "remove") {
-      const target = interaction.options.getUser("user");
-      const allow = sub === "add";
-      await interaction.channel.permissionOverwrites.edit(target.id, {
-        ViewChannel: allow,
-        SendMessages: allow,
-      }).catch(() => {});
-      return sendEmbed(`${allow ? E.success : E.error} user ${allow ? "added" : "removed"}`, `${allow ? E.agree : E.angry} ${target} has been ${allow ? "added to" : "removed from"} the ticket.`);
+    // ── PRIORITY ──────────────────────────────────────────
+    if (sub === "priority") {
+      const ticket = await getTicket();
+      if (!ticket) return sendEmbed(`${E.error} not a ticket`, `${E.angry} no open ticket here.`, 0xff0000);
+      const category = await getCategory(ticket.category_id);
+      if (!tickets.isStaff(member, category, guild, member?.permissions)) {
+        return sendEmbed(`${E.error} staff only`, `${E.angry} only staff can change priority.`, 0xff0000);
+      }
+      const level = interaction.options.getString("level");
+      await pool.query(`UPDATE ticket_channels SET priority = $1 WHERE channel_id = $2`, [level, interaction.channelId]);
+      const rest = String(interaction.channel.name || "").split("-").slice(1).join("-") || "ticket";
+      await interaction.channel.setName(`${level}-${rest}`.slice(0, 100)).catch(() => {});
+      return sendEmbed(`${E.success} priority updated`, `ticket priority is now ${tickets.PRIORITIES[level] || level}.`);
     }
 
-    // ── TAG ──────────────────────────────────────────────
+    // ── ADD / REMOVE USER ─────────────────────────────────
+    if (sub === "add" || sub === "remove") {
+      const ticket = await getTicket();
+      if (!ticket) return sendEmbed(`${E.error} not a ticket`, `${E.angry} no open ticket here.`, 0xff0000);
+      const category = await getCategory(ticket.category_id);
+      const allowed = String(ticket.user_id) === String(interaction.user.id)
+        || tickets.isStaff(member, category, guild, member?.permissions);
+      if (!allowed) return sendEmbed(`${E.error} not allowed`, `${E.angry} only the ticket opener or staff can change who is in the ticket.`, 0xff0000);
+      const target = interaction.options.getUser("user");
+      const allow = sub === "add";
+      const perms = allow
+        ? {
+          ViewChannel: true,
+          SendMessages: true,
+          ReadMessageHistory: true,
+          AttachFiles: true,
+          EmbedLinks: true,
+        }
+        : {
+          ViewChannel: false,
+          SendMessages: false,
+        };
+      await interaction.channel.permissionOverwrites.edit(target.id, perms).catch(() => {});
+      return sendEmbed(
+        `${allow ? E.success : E.error} user ${allow ? "added" : "removed"}`,
+        `${allow ? E.agree : E.angry} ${target} has been ${allow ? "added to" : "removed from"} the ticket.`
+      );
+    }
+
+    // ── TAG ───────────────────────────────────────────────
     if (sub === "tag") {
-      const tag = interaction.options.getString("tag").toLowerCase();
-      const ticket = await pool.query(`SELECT tags FROM ticket_channels WHERE channel_id=$1 AND guild_id=$2 AND status='open'`, [interaction.channelId, guild.id]);
-      if (!ticket.rows[0]) return sendEmbed(`${E.error} not a ticket`, `${E.angry} no open ticket.`, 0xff0000);
-      let tags = ticket.rows[0].tags || [];
+      const tag = interaction.options.getString("tag").toLowerCase().trim();
+      if (!tag) return sendEmbed(`${E.error} bad tag`, `${E.angry} tag cannot be empty.`, 0xff0000);
+      const ticket = await getTicket();
+      if (!ticket) return sendEmbed(`${E.error} not a ticket`, `${E.angry} no open ticket here.`, 0xff0000);
+      const category = await getCategory(ticket.category_id);
+      if (!tickets.isStaff(member, category, guild, member?.permissions)) {
+        return sendEmbed(`${E.error} staff only`, `${E.angry} only staff can tag tickets.`, 0xff0000);
+      }
+      const tags = Array.isArray(ticket.tags) ? [...ticket.tags] : [];
       if (!tags.includes(tag)) {
         tags.push(tag);
-        await pool.query(`UPDATE ticket_channels SET tags=$1 WHERE channel_id=$2`, [tags, interaction.channelId]);
+        await pool.query(`UPDATE ticket_channels SET tags = $1 WHERE channel_id = $2`, [tags, interaction.channelId]);
       }
       return sendEmbed(`${E.success} tag added`, `${E.agree} tag **${tag}** added.`);
     }
 
-    // ── STATS ────────────────────────────────────────────
+    // ── STATS ─────────────────────────────────────────────
     if (sub === "stats") {
-      if (!member.permissions.has(PermissionFlagsBits.Administrator)) return sendEmbed(`${E.error} admin only`, `${E.angry} you need administrator.`, 0xff0000);
+      if (!isAdmin) return sendEmbed(`${E.error} admin only`, `${E.angry} you need administrator permission.`, 0xff0000);
       const res = await pool.query(`
-        SELECT category_id, COUNT(*) as total,
-        SUM(CASE WHEN status='open' THEN 1 ELSE 0 END) as open,
-        SUM(CASE WHEN status='closed' THEN 1 ELSE 0 END) as closed,
-        AVG(rating) as avg_rating
-        FROM ticket_channels WHERE guild_id=$1 GROUP BY category_id`, [guild.id]);
+        SELECT category_id, COUNT(*) AS total,
+          SUM(CASE WHEN status = 'open' THEN 1 ELSE 0 END) AS open,
+          SUM(CASE WHEN status = 'closed' THEN 1 ELSE 0 END) AS closed,
+          AVG(rating) AS avg_rating
+        FROM ticket_channels
+        WHERE guild_id = $1
+        GROUP BY category_id`, [guild.id]);
       if (!res.rows.length) return sendEmbed(`${E.error} no data`, `${E.angry} no tickets yet.`, 0xff0000);
-      const lines = res.rows.map(r => `**${r.category_id}**: total ${r.total}, open ${r.open}, closed ${r.closed}, avg rating ${r.avg_rating ? r.avg_rating.toFixed(1) : 'n/a'}`);
-      return sendEmbed(`${E.ticket} ticket stats`, lines.join('\n'), 0x7c7ce0, false);
+      const categories = await tickets.getCategories(pool, guild.id);
+      const nameOf = (id) => categories.find(c => String(c.category_id) === String(id))?.name || id;
+      const lines = res.rows.map(r =>
+        `**${nameOf(r.category_id)}**: total ${r.total}, open ${r.open}, closed ${r.closed}, avg rating ${r.avg_rating ? Number(r.avg_rating).toFixed(1) : "n/a"}`
+      );
+      return sendEmbed(`${E.ticket} ticket stats`, lines.join("\n").slice(0, 4000), COLOR, false);
     }
 
-    // ── DELETE (admin) ───────────────────────────────────
+    // ── DELETE (admin) ────────────────────────────────────
     if (sub === "delete") {
-      if (!member.permissions.has(PermissionFlagsBits.Administrator)) return sendEmbed(`${E.error} admin only`, `${E.angry} you need administrator.`, 0xff0000);
+      if (!isAdmin) return sendEmbed(`${E.error} admin only`, `${E.angry} you need administrator permission.`, 0xff0000);
       const channel = interaction.options.getChannel("channel");
-      await pool.query(`DELETE FROM ticket_channels WHERE channel_id=$1 AND guild_id=$2`, [channel.id, guild.id]);
+      const existing = await pool.query(
+        `SELECT channel_id FROM ticket_channels WHERE channel_id = $1 AND guild_id = $2`,
+        [channel.id, guild.id]
+      );
+      if (!existing.rows.length) {
+        return sendEmbed(`${E.error} not a ticket`, `${E.angry} that channel is not a saved ticket.`, 0xff0000);
+      }
+      await pool.query(`DELETE FROM ticket_channels WHERE channel_id = $1 AND guild_id = $2`, [channel.id, guild.id]);
       await channel.delete("admin delete").catch(() => {});
       return sendEmbed(`${E.success} ticket deleted`, `${E.agree} deleted ${channel}.`);
     }
 
-    return sendEmbed(`${E.error} unknown`, "unknown subcommand.");
+    return sendEmbed(`${E.error} unknown`, "unknown subcommand.", 0xff0000);
   },
 };
