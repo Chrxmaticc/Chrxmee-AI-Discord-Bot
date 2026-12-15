@@ -121,11 +121,13 @@ module.exports = {
       // Build embed if enabled
       let embed = null;
       if (settings.embed_enabled) {
+        const finalTitle = settings.embed_title ? replaceVariables(settings.embed_title, member, guild) : null;
+        const finalFooter = settings.embed_footer ? replaceVariables(settings.embed_footer, member, guild) : "chromed";
         embed = new EmbedBuilder()
           .setColor(parseInt(settings.embed_color || "7c7ce0", 16))
-          .setTitle(settings.embed_title || null)
+          .setTitle(finalTitle)
           .setDescription(finalMessage)
-          .setFooter({ text: settings.embed_footer || "chromed" })
+          .setFooter({ text: finalFooter })
           .setTimestamp();
       }
 
@@ -134,7 +136,7 @@ module.exports = {
       if (settings.button_enabled && settings.button_url) {
         const row = new ActionRowBuilder().addComponents(
           new ButtonBuilder()
-            .setLabel(settings.button_label || "click here")
+            .setLabel(replaceVariables(settings.button_label || "click here", member, guild).slice(0, 80))
             .setStyle(ButtonStyle.Link)
             .setURL(settings.button_url)
         );

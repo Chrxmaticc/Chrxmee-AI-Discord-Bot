@@ -91,6 +91,8 @@ module.exports = {
     .addSubcommand(sub => sub.setName("role").setDescription("set auto role on join")
       .addRoleOption(opt => opt.setName("role").setDescription("role to assign").setRequired(true))
     )
+    // Variables
+    .addSubcommand(sub => sub.setName("variables").setDescription("show all variables you can use in welcome messages"))
     // Test
     .addSubcommand(sub => sub.setName("test").setDescription("preview the welcome message")),
 
@@ -263,6 +265,24 @@ module.exports = {
         const role = interaction.options.getRole("role");
         await pool.query(`UPDATE welcome_settings SET auto_role_id = $1 WHERE guild_id = $2`, [role.id, guildId]);
         return sendEmbed(`${E.success} auto role set`, `${E.agree} new members will get ${role}.`);
+      }
+
+      // VARIABLES
+      if (sub === "variables") {
+        const lines = [
+          "`{user}` — the member's username",
+          "`{mention}` — pings the member",
+          "`{server}` — server name",
+          "`{membercount}` — number of members in the server",
+          "`{joindate}` — date the member joined the server",
+          "`{accountage}` — how many days old the member's account is",
+        ].join("\n");
+        return sendEmbed(
+          `${E.ai} welcome variables`,
+          `${lines}\n\n**example:**\nwelcome {mention} to {server}! you are member #{membercount}.`,
+          0x7c7ce0,
+          false
+        );
       }
 
       // TEST
