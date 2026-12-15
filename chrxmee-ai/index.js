@@ -124,8 +124,8 @@ addSpeechEvent(client);
 // set LAVALINK_URL (host:port), LAVALINK_AUTH and LAVALINK_SECURE in the env.
 // LAVALINK_URL can also be a full http:// or https:// url.
 function lavalinkNode() {
-  let raw = String(process.env.LAVALINK_URL || "chrxmee-lavalink-j7u3.onrender.com:443").trim();
-  let secure = !/^(false|0|no)$/i.test(String(process.env.LAVALINK_SECURE ?? "true"));
+  let raw = String(process.env.LAVALINK_URL || "http://eu15-free.falixserver.net:22988").trim();
+  let secure = !/^(false|0|no)$/i.test(String(process.env.LAVALINK_SECURE ?? "false"));
   if (/^https?:\/\//i.test(raw)) {
     secure = /^https:/i.test(raw);
     raw = raw.replace(/^https?:\/\//i, "");
@@ -133,7 +133,7 @@ function lavalinkNode() {
   return {
     name: process.env.LAVALINK_NAME || "chrxmee-lavalink",
     url: raw.replace(/\/+$/, ""),
-    auth: process.env.LAVALINK_AUTH || "chrxmaticc2026",
+    auth: process.env.LAVALINK_AUTH || "youshallnotpass",
     secure,
   };
 }
