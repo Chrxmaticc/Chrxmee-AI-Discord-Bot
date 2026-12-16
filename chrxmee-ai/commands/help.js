@@ -4,7 +4,7 @@ const MODULES = {
   ai: {
     label: "AI & Chat",
     emoji: "<:Chrxmaticc_AI:1480094799292928132>",
-    commands: ["ai", "ask", "chat", "imagine", "mode", "model", "custom-interactions", "brain-dump", "clear-brain", "history", "summarize", "translate", "dream", "debate", "debate-topic", "oracle", "quote", "vibe-check", "code-generate"],
+    commands: ["agent", "ai", "ask", "chat", "imagine", "mode", "model", "custom-interactions", "brain-dump", "clear-brain", "history", "summarize", "translate", "dream", "debate", "debate-topic", "oracle", "quote", "vibe-check", "code-generate"],
     color: 0x9146ff
   },
   fun: {
@@ -22,7 +22,7 @@ const MODULES = {
   customization: {
     label: "Customization",
     emoji: "<:Settings:1525601248278216725>",
-    commands: ["customize", "force-customize", "embed", "customcmd"],
+    commands: ["customize", "embed", "customcmd"],
     color: 0xff69b4
   },
   moderation: {

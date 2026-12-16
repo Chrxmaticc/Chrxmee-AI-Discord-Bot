@@ -5,7 +5,7 @@ const {
   SeparatorBuilder, SeparatorSpacingSize, MessageFlags, ChannelType,
 } = require('discord.js');
 
-const { store, constants } = require('../cogs/moderation');
+const { store, constants, discordAutoMod } = require('../cogs/moderation');
 const { AUTOMOD_RULES, ESCALATION_PRESETS } = constants;
 
 const E = {
@@ -55,7 +55,8 @@ function buildMain(guildId, hint) {
   cont.addTextDisplayComponents(new TextDisplayBuilder().setContent(`${c.enabled ? E.on : E.off} **status:** ${c.enabled ? 'enabled' : 'disabled'}`));
   cont.addTextDisplayComponents(new TextDisplayBuilder().setContent(`${E.file} **modlog:** ${c.logChannel ? `<#${c.logChannel}>` : '*not set*'}`));
   cont.addTextDisplayComponents(new TextDisplayBuilder().setContent(`${E.warn} **escalation:** ${c.escalation.length} rule(s) · warn expiry \`${c.warnExpiryDays}d\``));
-  cont.addTextDisplayComponents(new TextDisplayBuilder().setContent(`${E.lock} **automod:** \`${c.automodEnabled ? 'on' : 'off'}\` · rules \`${c.automodRules.length}\``));
+  cont.addTextDisplayComponents(new TextDisplayBuilder().setContent(`${E.lock} **automod:** \`${c.automodEnabled ? 'on' : 'off'}\` · rules \`${c.automodRules.length}\` · ai \`${c.automodAiEnabled ? 'on' : 'off'}\``));
+  cont.addTextDisplayComponents(new TextDisplayBuilder().setContent(`${E.settings} **discord automod:** \`${c.discordAutomodEnabled ? 'on' : 'off'}\` · keywords \`${(c.discordAutomodKeywords || []).length}\``));
   cont.addTextDisplayComponents(new TextDisplayBuilder().setContent(`${E.ban} **raid mode:** \`${c.raidEnabled ? 'on' : 'off'}\` · \`${c.raidThreshold}/${c.raidWindowSeconds}s\``));
   cont.addTextDisplayComponents(new TextDisplayBuilder().setContent(`${E.member} **immune:** ${c.immuneRoles.length} role(s) · ${c.immuneUsers.length} user(s)`));
   cont.addSeparatorComponents(new SeparatorBuilder().setDivider(true).setSpacing(SeparatorSpacingSize.Small));
@@ -280,23 +281,38 @@ module.exports = {
           const config = store.getConfig(guildId);
           const opts = [
             new StringSelectMenuOptionBuilder().setLabel(`${config.automodEnabled ? '✅ ' : '⬜ '}toggle automod`).setValue('toggle'),
+            new StringSelectMenuOptionBuilder().setLabel(`rule action: ${config.automodAction}`).setValue('action').setDescription('warn, timeout or just delete'),
             ...AUTOMOD_RULES.map(r => new StringSelectMenuOptionBuilder()
               .setLabel(`${config.automodRules.includes(r.id) ? '✅ ' : '⬜ '}${r.label}`)
               .setValue(`rule_${r.id}`)
               .setDescription(r.desc)),
             new StringSelectMenuOptionBuilder().setLabel('configure thresholds').setValue('thresholds'),
+            new StringSelectMenuOptionBuilder().setLabel(`${config.automodAiEnabled ? '✅ ' : '⬜ '}ai moderation`).setValue('ai_toggle').setDescription('chromed reads every message for rule breaks'),
+            new StringSelectMenuOptionBuilder().setLabel(`ai action: ${config.automodAiAction}`).setValue('ai_action').setDescription('warn, timeout or flag only'),
+            new StringSelectMenuOptionBuilder().setLabel(`ai sensitivity: ${config.automodAiSensitivity}`).setValue('ai_sens'),
+            new StringSelectMenuOptionBuilder().setLabel('ai moderation instructions').setValue('ai_prompt').setDescription('extra rules for chromed to follow'),
+            new StringSelectMenuOptionBuilder().setLabel(`${config.discordAutomodEnabled ? '✅ ' : '⬜ '}discord automod`).setValue('dc_toggle').setDescription('use discord built-in automod rules'),
+            new StringSelectMenuOptionBuilder().setLabel('discord automod settings').setValue('dc_settings'),
+            new StringSelectMenuOptionBuilder().setLabel('sync discord automod now').setValue('dc_sync'),
+            new StringSelectMenuOptionBuilder().setLabel('blocked words').setValue('blocked_words').setDescription('server word list for the blocked_words rule'),
           ];
+          let hint = '';
           const p = await pickMenu(interaction, userId, `${E.lock} automod`, opts);
           if (!p) return redraw();
-          if (p.values[0] === 'toggle') {
+          const choice = p.values[0];
+
+          if (choice === 'toggle') {
             store.updateConfig(guildId, { automodEnabled: !config.automodEnabled });
-          } else if (p.values[0] === 'thresholds') {
+          } else if (choice === 'action') {
+            store.updateConfig(guildId, { automodAction: cycleList(['warn', 'timeout', 'none'], config.automodAction) });
+          } else if (choice === 'thresholds') {
             const m = new ModalBuilder().setCustomId('am_th').setTitle('automod thresholds');
             m.addComponents(
               new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('men').setLabel('max mentions').setStyle(TextInputStyle.Short).setRequired(true).setValue(String(config.automodMentionCap)).setMaxLength(2)),
               new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('cap').setLabel('caps %').setStyle(TextInputStyle.Short).setRequired(true).setValue(String(config.automodCapsPercent)).setMaxLength(3)),
               new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('sp').setLabel('spam: count').setStyle(TextInputStyle.Short).setRequired(true).setValue(String(config.automodSpamCount)).setMaxLength(2)),
               new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('spw').setLabel('spam: window seconds').setStyle(TextInputStyle.Short).setRequired(true).setValue(String(config.automodSpamWindow)).setMaxLength(3)),
+              new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('nl').setLabel('max line breaks').setStyle(TextInputStyle.Short).setRequired(true).setValue(String(config.automodNewlineMax)).setMaxLength(2)),
             );
             const s = await openModal(interaction, userId, m, 'set thresholds');
             if (s) {
@@ -305,15 +321,75 @@ module.exports = {
                 automodCapsPercent: Math.max(50, Math.min(100, parseInt(s.fields.getTextInputValue('cap'), 10) || 70)),
                 automodSpamCount: Math.max(2, Math.min(20, parseInt(s.fields.getTextInputValue('sp'), 10) || 4)),
                 automodSpamWindow: Math.max(2, Math.min(60, parseInt(s.fields.getTextInputValue('spw'), 10) || 6)),
+                automodNewlineMax: Math.max(2, Math.min(50, parseInt(s.fields.getTextInputValue('nl'), 10) || 8)),
               });
             }
-          } else if (p.values[0].startsWith('rule_')) {
-            const id = p.values[0].slice(5);
+          } else if (choice === 'ai_toggle') {
+            store.updateConfig(guildId, { automodAiEnabled: !config.automodAiEnabled });
+          } else if (choice === 'ai_action') {
+            store.updateConfig(guildId, { automodAiAction: cycleList(['warn', 'timeout', 'flag'], config.automodAiAction) });
+          } else if (choice === 'ai_sens') {
+            store.updateConfig(guildId, { automodAiSensitivity: cycleList(['low', 'medium', 'high'], config.automodAiSensitivity) });
+          } else if (choice === 'ai_prompt') {
+            const m = new ModalBuilder().setCustomId('am_ai_prompt').setTitle('ai moderation instructions');
+            m.addComponents(new ActionRowBuilder().addComponents(
+              new TextInputBuilder().setCustomId('p').setLabel('extra rules for chromed (optional)').setStyle(TextInputStyle.Paragraph).setRequired(false).setMaxLength(600).setValue(config.automodAiPrompt || '')
+            ));
+            const s = await openModal(interaction, userId, m, 'edit instructions');
+            if (s) store.updateConfig(guildId, { automodAiPrompt: s.fields.getTextInputValue('p').trim() });
+          } else if (choice === 'blocked_words') {
+            const m = new ModalBuilder().setCustomId('am_words').setTitle('blocked words');
+            m.addComponents(new ActionRowBuilder().addComponents(
+              new TextInputBuilder().setCustomId('w').setLabel('words, comma separated').setStyle(TextInputStyle.Paragraph).setRequired(false).setMaxLength(1000).setValue((config.automodBlockedWords || []).join(', '))
+            ));
+            const s = await openModal(interaction, userId, m, 'edit words');
+            if (s) {
+              const words = [...new Set(parseCsvList(s.fields.getTextInputValue('w')).map(w => w.toLowerCase()))].slice(0, 200);
+              store.updateConfig(guildId, { automodBlockedWords: words });
+            }
+          } else if (choice === 'dc_toggle') {
+            store.updateConfig(guildId, { discordAutomodEnabled: !config.discordAutomodEnabled });
+            const res = await discordAutoMod.sync(interaction.guild, store.getConfig(guildId));
+            hint = res.ok ? `${E.success} ${res.message}` : `${E.error} ${res.error}`;
+            return redraw(hint);
+          } else if (choice === 'dc_settings') {
+            const m = new ModalBuilder().setCustomId('am_dc').setTitle('discord automod settings');
+            m.addComponents(
+              new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('men').setLabel('mention limit (1-100)').setStyle(TextInputStyle.Short).setRequired(true).setValue(String(config.discordAutomodMentionLimit)).setMaxLength(3)),
+              new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('spam').setLabel('spam filter (on/off)').setStyle(TextInputStyle.Short).setRequired(true).setValue(config.discordAutomodSpam ? 'on' : 'off').setMaxLength(3)),
+              new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('pre').setLabel('presets: profanity, sexual, slurs').setStyle(TextInputStyle.Short).setRequired(false).setValue((config.discordAutomodPresets || []).join(', ')).setMaxLength(60)),
+              new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('act').setLabel('action: block, timeout, alert').setStyle(TextInputStyle.Short).setRequired(true).setValue(config.discordAutomodAction || 'block').setMaxLength(10)),
+              new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('kw').setLabel('keywords, comma separated').setStyle(TextInputStyle.Paragraph).setRequired(false).setValue((config.discordAutomodKeywords || []).join(', ')).setMaxLength(1000)),
+            );
+            const s = await openModal(interaction, userId, m, 'edit discord automod');
+            if (s) {
+              const presets = parseCsvList(s.fields.getTextInputValue('pre')).map(x => x.toLowerCase()).filter(x => ['profanity', 'sexual', 'slurs'].includes(x));
+              const actionRaw = s.fields.getTextInputValue('act').trim().toLowerCase();
+              const action = ['block', 'timeout', 'alert'].includes(actionRaw) ? actionRaw : 'block';
+              const spamRaw = s.fields.getTextInputValue('spam').trim().toLowerCase();
+              store.updateConfig(guildId, {
+                discordAutomodMentionLimit: Math.max(1, Math.min(100, parseInt(s.fields.getTextInputValue('men'), 10) || 6)),
+                discordAutomodSpam: !['off', 'false', 'no', '0'].includes(spamRaw),
+                discordAutomodPresets: presets,
+                discordAutomodAction: action,
+                discordAutomodKeywords: parseCsvList(s.fields.getTextInputValue('kw')).slice(0, 200),
+              });
+              if (config.discordAutomodEnabled) {
+                const res = await discordAutoMod.sync(interaction.guild, store.getConfig(guildId));
+                hint = res.ok ? `${E.success} ${res.message}` : `${E.error} ${res.error}`;
+              }
+            }
+            return redraw(hint);
+          } else if (choice === 'dc_sync') {
+            const res = await discordAutoMod.sync(interaction.guild, config);
+            return redraw(res.ok ? `${E.success} ${res.message}` : `${E.error} ${res.error}`);
+          } else if (choice.startsWith('rule_')) {
+            const id = choice.slice(5);
             const has = config.automodRules.includes(id);
             const next = has ? config.automodRules.filter(r => r !== id) : [...config.automodRules, id];
             store.updateConfig(guildId, { automodRules: next });
           }
-          return redraw();
+          return redraw(hint);
         }
 
         /* raid */
@@ -464,4 +540,13 @@ function parseDuration(str) {
   const n = parseInt(m[1], 10);
   const unit = m[2].toLowerCase();
   return n * { s: 1000, m: 60000, h: 3600000, d: 86400000, w: 604800000 }[unit];
+}
+
+function cycleList(list, current) {
+  const i = list.indexOf(current);
+  return list[(i + 1) % list.length];
+}
+
+function parseCsvList(str) {
+  return String(str || '').split(/[,\n]/).map(s => s.trim()).filter(Boolean);
 }

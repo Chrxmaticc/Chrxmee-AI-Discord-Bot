@@ -18,7 +18,7 @@ module.exports = {
       originalExecute.set(name, original);
 
       command.execute = async function (interaction, ...rest) {
-        if (name === "blacklist" || name === "whitelist" || name === "cmdaccess") {
+        if (name === "owner" || name === "blacklist" || name === "whitelist" || name === "cmdaccess") {
           return original.call(this, interaction, ...rest);
         }
 

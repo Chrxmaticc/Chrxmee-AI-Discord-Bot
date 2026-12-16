@@ -23,6 +23,12 @@ const AUTOMOD_RULES = [
   { id: 'links',         label: 'external links',   desc: 'non-whitelisted urls',            weight: 2 },
   { id: 'zalgo',         label: 'zalgo filter',     desc: 'combining diacritics spam',       weight: 2 },
   { id: 'emoji_spam',    label: 'emoji spam',       desc: 'too many emojis in a row',        weight: 1 },
+  { id: 'everyone_ping', label: 'everyone ping',     desc: '@everyone / @here from non-staff', weight: 3 },
+  { id: 'newline_spam',  label: 'newline flood',     desc: 'too many line breaks',            weight: 2 },
+  { id: 'repeat_chars',  label: 'repeated chars',    desc: 'one character spammed (aaaaaa)',  weight: 1 },
+  { id: 'zero_width',    label: 'invisible chars',   desc: 'zero-width / invisible unicode',  weight: 2 },
+  { id: 'phishing',      label: 'phishing / scam',  desc: 'fake nitro, gift cards, shortlinks', weight: 4 },
+  { id: 'blocked_words', label: 'blocked words',     desc: 'your server word list',           weight: 3 },
 ];
 
 const ESCALATION_PRESETS = [

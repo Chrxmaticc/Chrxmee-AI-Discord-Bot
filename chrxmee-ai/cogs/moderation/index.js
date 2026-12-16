@@ -7,5 +7,6 @@ module.exports = {
   modlog: require('./modlog'),
   raidMode: require('./raidMode'),
   automod: require('./automod'),
+  discordAutoMod: require('./discordAutoMod'),
   engine: require('./engine'),
 };

@@ -102,6 +102,24 @@ function defaultConfig(guildId) {
     automodAction: 'warn',   // warn | timeout | none
     automodIgnoreRoles: [],
     automodIgnoreChannels: [],
+    automodNewlineMax: 8,
+    automodRepeatMax: 12,
+    automodBlockedWords: [],
+
+    /* auto ai moderation */
+    automodAiEnabled: false,
+    automodAiAction: 'warn',       // warn | timeout | flag
+    automodAiSensitivity: 'medium', // low | medium | high
+    automodAiPrompt: '',
+
+    /* discord native automod */
+    discordAutomodEnabled: false,
+    discordAutomodKeywords: [],
+    discordAutomodPresets: ['profanity', 'slurs'],
+    discordAutomodMentionLimit: 6,
+    discordAutomodSpam: true,
+    discordAutomodAction: 'block',  // block | timeout | alert
+    discordAutomodAlertChannel: null,
 
     updatedAt: Date.now(),
   };
