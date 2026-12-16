@@ -22,7 +22,10 @@ const hookedPlayers = new WeakSet();
 const failureNoted = new Map();  // guildId -> { encoded, at }
 const pendingFallbacks = new Map(); // guildId -> Promise<boolean>
 const advanceLog = new Map();    // guildId -> { encoded, at }
-const lastVoiceClose = new Map(); // guildId -> { code, at }
+const lastVoiceClose = new Map(); // guildId -> { code, reason, at }
+const voiceNotice = new Map();    // guildId -> { code, at }
+const liveJoins = new Set();      // guildIds with a join being checked
+const leaving = new Set();        // guildIds leaving voice on purpose
 const nodeInfoCache = new WeakMap(); // node -> { info, caps, at }
 const settingsCache = new Map(); // guildId -> music_settings row
 const schemaReady = new WeakMap(); // pool -> Promise
@@ -125,6 +128,7 @@ const NODE_INFO_TTL_MS = 5 * 60 * 1000;
 const ADVANCE_GUARD_MS = 2500;
 const FAILURE_ADVANCE_DELAY_MS = 3000;
 const FAILURE_NOTE_TTL_MS = 15000;
+const JOIN_CHECK_MS = 1600;
 
 // soundy ends its errors with soundy={"code":...}; each code becomes plain words.
 const SOUNDY_ERRORS = {
@@ -137,14 +141,60 @@ const SOUNDY_ERRORS = {
 
 // Discord voice close codes that a person can act on.
 const VOICE_CLOSED = {
-  4006: "discord ended the voice session. run /music play again.",
-  4014: "discord moved the bot out of the voice channel. run /music play again.",
+  4001: "discord did not understand the voice request. try again.",
+  4004: "discord rejected the voice login. try again.",
+  4006: "discord ended the voice session. run /music join again.",
+  4009: "the voice session timed out. run /music join again.",
+  4011: "discord could not find the voice server. try again.",
+  4014: "discord disconnected the bot from the voice channel.",
   4015: "discord's voice server crashed. try again.",
-  4016: "discord did not accept the voice encryption. update Lavalink to 4.2.0 or newer.",
-  4017: "discord requires end-to-end encryption (DAVE) in voice. update Lavalink to 4.2.0 or newer.",
+  4016: "discord did not accept the voice encryption. the music server needs Lavalink 4.2.0 or newer.",
+  4017: "discord requires end-to-end encryption (DAVE) in voice. the music server needs Lavalink 4.2.0 or newer.",
+  4020: "discord said the voice request was malformed. try again.",
   4021: "discord is limiting voice joins for this bot. wait a minute, then try again.",
   4022: "the voice call ended. join again.",
 };
+
+function voiceClosedText(code, reason) {
+  if (VOICE_CLOSED[code]) return VOICE_CLOSED[code];
+  const extra = String(reason || "").trim().slice(0, 120);
+  if (code) return `discord closed the voice connection (code **${code}**${extra ? `: ${extra}` : ""}).`;
+  return "discord closed the voice connection.";
+}
+
+function nodeVersion(info) {
+  const raw = info?.version;
+  if (raw && typeof raw === "object") {
+    if (raw.semver) return String(raw.semver);
+    const parts = [raw.major, raw.minor, raw.patch].filter((v) => v != null);
+    return parts.length ? parts.join(".") : "";
+  }
+  return String(raw || "").trim();
+}
+
+// null means the version is unknown, so do not block the join.
+function versionAtLeast(version, wantMajor, wantMinor) {
+  const match = /(\d+)\.(\d+)(?:\.(\d+))?/.exec(String(version || ""));
+  if (!match) return null;
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  if (major !== wantMajor) return major > wantMajor;
+  return minor >= wantMinor;
+}
+
+function joinVoiceError(err) {
+  const status = Number(err?.status || 0);
+  const raw = String(err?.message || err || "").trim();
+  const low = raw.toLowerCase();
+  if (low.includes("channelid must be provided") || low.includes("voice state") || low.includes("token, endpoint")) {
+    return "the music server is too old for Discord's voice encryption. it needs Lavalink 4.2.0 or newer.";
+  }
+  if (status === 401 || status === 403) return "the music server rejected the password. check LAVALINK_AUTH.";
+  if (low.includes("existing connection")) return "i'm already connected to a voice channel.";
+  if (/not established in \d+ seconds/.test(low)) return "discord did not answer the voice join in time. check that i can connect to that channel, then try again.";
+  if (raw) return raw.slice(0, 160);
+  return "the music server refused the join.";
+}
 
 // ── HELPERS ──
 function parseTime(str) {
@@ -964,6 +1014,8 @@ async function playPrevious(player, guildId) {
 }
 
 async function stopAndLeave(client, guildId, refreshPanel = true) {
+  const key = String(guildId);
+  leaving.add(key);
   queues.delete(guildId);
   markers.delete(guildId);
   history.delete(guildId);
@@ -975,6 +1027,127 @@ async function stopAndLeave(client, guildId, refreshPanel = true) {
   clearEndWatcher(guildId);
   await client.shoukaku.leaveVoiceChannel(guildId).catch(() => {});
   if (refreshPanel) refreshStoredPanel(client, guildId).catch(() => {});
+  const timer = setTimeout(() => leaving.delete(key), 5000);
+  if (typeof timer.unref === "function") timer.unref();
+}
+
+function clientOfPlayer(player) {
+  return botClient || player?.node?.manager?.connector?.client || null;
+}
+
+// Where Discord says the bot is right now (null means not in voice).
+function botVoiceChannelId(client, guild) {
+  const userId = client?.user?.id;
+  return guild?.members?.me?.voice?.channelId
+    || guild?.voiceStates?.cache?.get?.(userId)?.channelId
+    || null;
+}
+
+// Shoukaku keeps a player after Discord drops the bot from voice. Treat that
+// player as dead so the bot never says it is in a channel when it is not.
+async function reconcilePlayer(client, guild, guildId) {
+  const player = client?.shoukaku?.players?.get?.(guildId) || null;
+  if (!player) return null;
+  let channelId = botVoiceChannelId(client, guild);
+  if (!channelId) {
+    await sleep(300);
+    channelId = botVoiceChannelId(client, guild);
+  }
+  const connection = client.shoukaku.connections?.get?.(guildId);
+  const connected = Boolean(connection && connection.state === 1 && connection.channelId);
+  if (!channelId || !connected) {
+    console.warn(`[music] clearing a dead voice connection for guild ${guildId}`);
+    await stopAndLeave(client, guildId).catch(() => {});
+    return null;
+  }
+  return player;
+}
+
+// Join voice and make sure the bot is still in the channel a moment later.
+// Discord now refuses old voice clients (DAVE), so a join can look fine and
+// then drop within seconds.
+async function joinVoice(client, guild, guildId, vc, shardId) {
+  const key = String(guildId);
+  const node = getNode(client);
+  if (!node) return { ok: false, message: `${E.error} the music server is not connected yet. try again in a moment.` };
+
+  const info = await getNodeInfo(node);
+  const version = nodeVersion(info);
+  const daveOk = versionAtLeast(version, 4, 2);
+  if (daveOk === false && vc.type !== ChannelType.GuildStageVoice) {
+    return {
+      ok: false,
+      message: `${E.error} this music server runs **Lavalink ${version}**. Discord now needs **Lavalink 4.2.0 or newer** to join voice. update the node, then try again.`,
+    };
+  }
+
+  liveJoins.add(key);
+  const startedAt = Date.now();
+  try {
+    let player;
+    try {
+      player = await client.shoukaku.joinVoiceChannel({
+        guildId,
+        channelId: vc.id,
+        shardId,
+        deaf: false,
+      });
+    } catch (err) {
+      console.error("[music] join failed:", err?.status || "", err?.message || err);
+      return { ok: false, message: `${E.error} could not join **${safe(vc.name, 60)}**: ${joinVoiceError(err)}` };
+    }
+
+    hookPlayer(player, guildId);
+    await sleep(JOIN_CHECK_MS);
+
+    const close = lastVoiceClose.get(key);
+    const closedAfterJoin = Boolean(close && close.at >= startedAt);
+    const inChannel = botVoiceChannelId(client, guild) === vc.id;
+    const connection = client.shoukaku.connections?.get?.(guildId);
+    const connected = Boolean(connection && connection.state === 1);
+    if (closedAfterJoin || !inChannel || !connected) {
+      const why = closedAfterJoin
+        ? voiceClosedText(close.code, close.reason)
+        : "discord did not keep the bot in that voice channel. check that i can connect to it.";
+      console.warn("[music] join did not stick:", closedAfterJoin ? close : { inChannel, connected });
+      await stopAndLeave(client, guildId).catch(() => {});
+      return { ok: false, message: `${E.error} could not stay in **${safe(vc.name, 60)}**. ${why}` };
+    }
+    return { ok: true, player };
+  } finally {
+    liveJoins.delete(key);
+  }
+}
+
+function noteVoiceProblem(client, guildId, code, reason) {
+  const key = String(guildId);
+  const now = Date.now();
+  const prev = voiceNotice.get(key);
+  if (prev && prev.code === code && now - prev.at < 15000) return false;
+  voiceNotice.set(key, { code, at: now });
+  send(textChannels.get(guildId), `${E.error} voice connection closed: ${voiceClosedText(code, reason)}`);
+  return true;
+}
+
+// Called when Discord says the bot is no longer in a voice channel.
+async function handleVoiceLeave(client, guildId) {
+  const key = String(guildId);
+  if (leaving.has(key) || liveJoins.has(key)) return;
+  const hasVoice = client?.shoukaku?.players?.get?.(guildId) || client?.shoukaku?.connections?.get?.(guildId);
+  if (!hasVoice) return;
+
+  const close = lastVoiceClose.get(key);
+  const recent = close && Date.now() - close.at < 15000;
+  if (recent) {
+    noteVoiceProblem(client, guildId, close.code, close.reason);
+  } else {
+    const prev = voiceNotice.get(key);
+    if (!prev || Date.now() - prev.at > 15000) {
+      voiceNotice.set(key, { code: 0, at: Date.now() });
+      send(textChannels.get(guildId), `${E.error} i was disconnected from the voice channel.`);
+    }
+  }
+  await stopAndLeave(client, guildId).catch(() => {});
 }
 
 async function handleButton(interaction) {
@@ -999,7 +1172,7 @@ async function handleButton(interaction) {
   if (interaction.channel && typeof interaction.channel.send === "function") {
     textChannels.set(guildId, interaction.channel);
   }
-  const player = client.shoukaku.players?.get(guildId);
+  const player = await reconcilePlayer(client, interaction.guild, guildId);
   const queue = queues.get(guildId) || [];
 
   const refreshPanel = async () => {
@@ -1365,13 +1538,24 @@ function hookPlayer(player, guildId) {
   });
 
   player.on("closed", (data) => {
+    const key = String(guildId);
     const code = Number(data?.code || 0);
-    const why = VOICE_CLOSED[code];
-    if (!why) return;
-    const prev = lastVoiceClose.get(guildId);
-    if (prev && prev.code === code && Date.now() - prev.at < 20000) return;
-    lastVoiceClose.set(guildId, { code, at: Date.now() });
-    send(textChannels.get(guildId), `${E.error} voice connection closed: ${why}`);
+    const reason = String(data?.reason || "");
+    lastVoiceClose.set(key, { code, reason, at: Date.now() });
+    console.warn(`[music] voice closed in guild ${guildId}: code=${code} reason=${reason || "none"}`);
+    if (leaving.has(key) || liveJoins.has(key)) return;
+    const timer = setTimeout(() => {
+      if (leaving.has(key) || liveJoins.has(key)) return;
+      const client = clientOfPlayer(player);
+      if (!client) return;
+      const guild = client.guilds?.cache?.get?.(guildId);
+      // Discord closes the old socket when the bot moves channel. Shoukaku
+      // sends the new voice info to Lavalink, so the bot stays in voice.
+      if (code === 4014 && botVoiceChannelId(client, guild)) return;
+      noteVoiceProblem(client, guildId, code, reason);
+      stopAndLeave(client, guildId).catch(() => {});
+    }, 1500);
+    if (typeof timer.unref === "function") timer.unref();
   });
 }
 
@@ -1500,6 +1684,7 @@ module.exports = {
     }
   },
   handleButton,
+  handleVoiceLeave,
 };
 
 async function run(interaction) {
@@ -1519,7 +1704,7 @@ async function run(interaction) {
   const node = getNode(client);
   if (!node) return interaction.editReply(`${E.error} the music server is not connected yet. try again in a moment.`);
 
-  let player = client.shoukaku.players.get(guildId);
+  let player = await reconcilePlayer(client, interaction.guild, guildId);
   const queue = queues.get(guildId) || [];
   const gm = markers.get(guildId) || { start: null, end: null, loop: false };
   const settings = settingsCache.get(String(guildId)) || defaultMusicSettings();
@@ -1534,19 +1719,14 @@ async function run(interaction) {
   if (sub === "join") {
     const vc = member?.voice?.channel;
     if (!vc) return interaction.editReply(`${E.error} you must be in a voice channel.`);
-    if (player) return interaction.editReply(`${E.error} i'm already in a voice channel.`);
-
-    try {
-      player = await client.shoukaku.joinVoiceChannel({
-        guildId,
-        channelId: vc.id,
-        shardId: interaction.guild.shardId,
-        deaf: false,
-      });
-      return interaction.editReply(`${E.voice} joined **${vc.name}**.`);
-    } catch (err) {
-      return interaction.editReply(`${E.error} failed to join: ${err.message}`);
+    if (player) {
+      const currentVc = botVoiceChannelId(client, interaction.guild);
+      return interaction.editReply(`${E.error} i'm already in ${currentVc ? `<#${currentVc}>` : "a voice channel"}.`);
     }
+
+    const joined = await joinVoice(client, interaction.guild, guildId, vc, interaction.guild.shardId);
+    if (!joined.ok) return interaction.editReply(joined.message);
+    return interaction.editReply(`${E.voice} joined **${safe(vc.name, 60)}**.`);
   }
 
   // ── SOURCES ──
@@ -1558,10 +1738,7 @@ async function run(interaction) {
       embed.setDescription("the music server did not report its sources. the bot will try SoundCloud for searches.");
       return interaction.editReply({ embeds: [embed] });
     }
-    const rawVersion = info.version;
-    const version = typeof rawVersion === "object" && rawVersion
-      ? rawVersion.semver || [rawVersion.major, rawVersion.minor, rawVersion.patch].filter((v) => v != null).join(".")
-      : String(rawVersion || "");
+    const version = nodeVersion(info);
     const sources = caps?.sources?.length ? caps.sources.map((s) => `\`${s}\``).join(", ") : "none";
     const plugins = caps?.plugins?.length ? caps.plugins.join(", ") : "none";
     const best = pickSearchSource(caps);
@@ -1571,6 +1748,13 @@ async function run(interaction) {
       { name: "Sources", value: sources.slice(0, 1024), inline: false },
       { name: "Plugins", value: plugins.slice(0, 1024), inline: false }
     );
+    if (versionAtLeast(version, 4, 2) === false) {
+      embed.addFields({
+        name: "Voice warning",
+        value: `${E.warn} Lavalink ${version || "unknown"} is too old for Discord voice. Lavalink 4.2.0 or newer is needed to join voice channels.`,
+        inline: false,
+      });
+    }
     if (caps && !caps.youtube) embed.setFooter({ text: "YouTube is not enabled on this server." });
     return interaction.editReply({ embeds: [embed] });
   }
@@ -1644,17 +1828,9 @@ async function run(interaction) {
     if (musicMeta) tracksToAdd[0].__music = musicMeta;
 
     if (!player) {
-      try {
-        player = await client.shoukaku.joinVoiceChannel({
-          guildId,
-          channelId: vc.id,
-          shardId: interaction.guild.shardId,
-          deaf: false,
-        });
-      } catch (err) {
-        player = client.shoukaku.players.get(guildId);
-        if (!player) return interaction.editReply(`${E.error} failed to join your voice channel: ${err.message}`);
-      }
+      const joined = await joinVoice(client, interaction.guild, guildId, vc, interaction.guild.shardId);
+      if (!joined.ok) return interaction.editReply(joined.message);
+      player = joined.player;
     }
 
     const wasEmpty = queue.length === 0;
