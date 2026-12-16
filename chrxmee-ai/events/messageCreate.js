@@ -920,6 +920,134 @@ async function sendAiReply(message, text, userId, client) {
 }
 
 /* ═══════════════════════════════════════════════════════════════
+   AGENT PING — "@chromed make me a channel" / "undo what I said"
+   ═══════════════════════════════════════════════════════════════ */
+async function handleAgentPing(message, client) {
+  if (!message.guild || !message.guildId) return false;
+  const me = client.user;
+  if (!me) return false;
+
+  const rawContent = String(message.content || "");
+  const isPinged = Boolean(message.mentions?.has(me) && !message.mentions.everyone);
+  /* strip only my own mention so user/role/channel mentions stay usable by tools */
+  const clean = rawContent
+    .replace(new RegExp(`<@!?${me.id}>`, "g"), "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!clean) return false;
+
+  let agent;
+  try { agent = require("../cogs/agent"); } catch { return false; }
+  const { state, runner } = agent;
+
+  const undoWithPing = runner.UNDO_RE.test(clean);
+  const plainUndo = !isPinged && runner.UNDO_RE.test(rawContent.trim());
+  const changeRequest = runner.looksLikeChangeRequest(clean);
+
+  /* without a ping, only react to a reply to chromed or a bare "undo what i said" when something can be undone */
+  let replyToBot = false;
+  if (!isPinged) {
+    if (!plainUndo && !changeRequest) return false;
+    if (message.reference?.message_id) {
+      const ref = message.reference.resolved || message.reference.cachedMessage
+        || await message.fetchReference().catch(() => null);
+      replyToBot = ref?.author?.id === me.id;
+    }
+    if (!replyToBot) {
+      if (!plainUndo) return false;
+      if (!state.lastRun(client, message.guildId)) return false;
+    }
+  }
+
+  const wantsUndo = isPinged ? undoWithPing : (plainUndo || (replyToBot && undoWithPing));
+  if (!wantsUndo && !changeRequest) return false;
+
+  const guild = message.guild;
+  const member = message.member || await guild.members.fetch(message.author.id).catch(() => null);
+  if (!member) return false;
+
+  const cfg = state.getConfig(client, guild.id);
+  if (!state.canUseAgent(member, guild, cfg)) {
+    if (!isPinged && !replyToBot) return false;
+    await message.reply({
+      content: `${E.error} you need admin or an allowed role to change the server. ask an admin to run \`/agent verify\`.`,
+      allowedMentions: NO_MENTIONS,
+    }).catch(() => {});
+    return true;
+  }
+
+  if (wantsUndo) {
+    const res = await runner.undoLastRun({ client, guild, state });
+    const text = stripMassPings((res.lines || []).join("\n") || "nothing to undo.");
+    const chunks = (text || "nothing to undo.").match(/[\s\S]{1,1850}/g) || [text];
+    await message.reply({ content: chunks[0], allowedMentions: NO_MENTIONS }).catch(() => {});
+    for (let i = 1; i < chunks.length && i < 4; i++) {
+      await message.channel.send({ content: chunks[i], allowedMentions: NO_MENTIONS }).catch(() => {});
+    }
+    return true;
+  }
+
+  if (!checkSmartRateLimit(message.author.id)) {
+    await message.reply({ content: "-# slow down twin, i'm still thinking.", allowedMentions: NO_MENTIONS }).catch(() => {});
+    return true;
+  }
+
+  try { message.channel.sendTyping().catch(() => {}); } catch {}
+
+  const statusMsg = await message.reply({ content: "-# on it...", allowedMentions: NO_MENTIONS }).catch(() => null);
+  let progressChain = Promise.resolve();
+  let lastProgressAt = 0;
+  const onProgress = (p) => {
+    const latest = p?.actions?.slice(-3).join("; ");
+    if (!latest || !statusMsg) return;
+    const now = Date.now();
+    if (now - lastProgressAt < 1500) return;
+    lastProgressAt = now;
+    progressChain = progressChain
+      .then(() => statusMsg.edit({
+        content: stripMassPings(`-# on it... ${latest}`).slice(0, 1900),
+        allowedMentions: NO_MENTIONS,
+      }))
+      .catch(() => {});
+  };
+
+  try {
+    const out = await runner.runAgent({ guild, member, prompt: clean, onProgress });
+    let text = String(out.text || "nothing changed.").trim();
+    if (out.undo?.length) {
+      state.pushRun(client, guild.id, {
+        userId: message.author.id,
+        prompt: clean,
+        text: text.length > 500 ? `${text.slice(0, 499)}…` : text,
+        actions: out.actions,
+        undo: out.undo,
+      });
+      text += '\n-# say "undo what I said" or use `/agent undo` to undo this.';
+    }
+    await progressChain;
+    const final = stripMassPings(text || "…");
+    const chunks = final.match(/[\s\S]{1,1850}/g) || [final];
+    if (statusMsg) {
+      await statusMsg.edit({ content: chunks[0], allowedMentions: NO_MENTIONS }).catch(() => {});
+      for (let i = 1; i < chunks.length && i < 4; i++) {
+        await message.channel.send({ content: chunks[i], allowedMentions: NO_MENTIONS }).catch(() => {});
+      }
+    } else {
+      for (let i = 0; i < chunks.length && i < 4; i++) {
+        await message.channel.send({ content: chunks[i], allowedMentions: NO_MENTIONS }).catch(() => {});
+      }
+    }
+  } catch (err) {
+    await progressChain;
+    console.error("[agent ping]", err.message);
+    const msg = `couldn't do that twin — \`${String(err.message || err).slice(0, 150)}\``;
+    if (statusMsg) await statusMsg.edit({ content: msg, allowedMentions: NO_MENTIONS }).catch(() => {});
+    else await message.reply({ content: msg, allowedMentions: NO_MENTIONS }).catch(() => {});
+  }
+  return true;
+}
+
+/* ═══════════════════════════════════════════════════════════════
    MAIN EXPORT
    ═══════════════════════════════════════════════════════════════ */
 module.exports = {
@@ -1089,6 +1217,17 @@ You HAVE seen the image. Never say "i can't see images" — you did. Just react 
           }).catch(() => {});
         }
         toolFailureNote = `\n\n# TOOL FAILURE\nThe "${tool.tool}" tool FAILED with: ${err.message}\nDo NOT make up what it would have returned.`;
+      }
+    }
+
+    // ═══════════════════════════════════════════════════════════
+    // 5c. Agent ping — "@chromed make me a channel" / "undo what I said"
+    // ═══════════════════════════════════════════════════════════
+    if (guildId) {
+      try {
+        if (await handleAgentPing(message, client)) return;
+      } catch (err) {
+        console.error("[agent ping]", err.message);
       }
     }
 
@@ -1376,6 +1515,7 @@ You HAVE seen the image. Never say "i can't see images" — you did. Just react 
 };
 
 // ─── Exports ───
+module.exports.handleAgentPing = handleAgentPing;
 module.exports.buildSystemPrompt = buildSystemPrompt;
 module.exports.MODELS = MODELS;
 module.exports.MODES = MODES;

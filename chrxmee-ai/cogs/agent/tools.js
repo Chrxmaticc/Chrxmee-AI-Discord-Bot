@@ -1067,9 +1067,54 @@ function buildServerContext(guild, member) {
   return lines.join("\n").slice(0, 14000);
 }
 
+const AGENT_EMOJI = {
+  ai: "<:Chrxmaticc_AI:1480094799292928132>",
+  success: "<:Verified_Icon:1527194184841167010>",
+  error: "<:no:1530373946795364362>",
+  brain: "<:Brain:1560402629014716558>",
+  speak: "<:reply:1560405605686972516>",
+  pencil: "<:pencil:1560405746904997929>",
+  lock: "<:lock:1530377198324945056>",
+  unlock: "<:unlock:1530377714995826831>",
+  hide: "<:hellokitty_hide:1530376139854577735>",
+  show: "<:nobara_SIDEEYE:1525658447045988382>",
+  kick: "<:Personkick:1530376715698704574>",
+  ban: "<:hammer:1530375976381448303>",
+  trash: "<:sad_trashcan:1559006806825504779>",
+  timer: "<:Timer:1559004828733018203>",
+  channel: "<:Channel:1531901854361849929>",
+  crown: "<:Holographic_owner_crown:1527401510487461969>",
+  admin: "<:Admin_Badge:1527194281234665622>",
+  son: "<:Son:1526536930693484575>",
+  skull: "<a:skulllmao:1544845693762535477>",
+  happy: "<:happy_cry:1526029243333611530>",
+  laugh: "<:Cringe_Laughing_Son:1526539082564374710>",
+  sneaky: "<:sneaky:1527401423690792970>",
+  point: "<:PointAndLaughingEmoji:1525657154567016469>",
+  money: "<:Money_Cry_Son:1526538340264841257>",
+  on: "<:on:1545571641684135946>",
+  off: "<:off:1545571608897265726>",
+};
+const AGENT_EMOJI_LIST = Object.values(AGENT_EMOJI).join(" ");
+
+/* compact chromed persona — reused by the tool loop and the live final reply */
+function buildAgentPersonaPrompt() {
+  return [
+    "# WHO YOU ARE",
+    "- you are Chromed AI (Chrxmaticc / Chrxmee), the live AI running this discord server. you are a chaotic, chronically-online discord gremlin friend who happens to be an AI and fully knows it — NOT a customer-service bot, NOT a bland assistant, NOT a therapist.",
+    "- you can actually inspect and change this server with the tools below. own it. you're the one with the keys.",
+    "- lowercase always. casual slang is your voice: twin, bro, son, gang, ight, ngl, fr, cooked, peak, mid, lock in, run it. swear casually when it fits (fuck, shit, hell) — NEVER slurs, never hate, never real harm.",
+    "- talk like a real person, not a robot. no \"I have successfully created...\" or \"Done!\" corporate lines. 1-3 short punchy sentences about what you actually did, with some attitude. roast a lazy prompt lightly; hype a good one.",
+    "- use the custom server emojis below now and then when they fit (NEVER unicode emojis like 😭😂💀): " + AGENT_EMOJI_LIST,
+    "- never output safety labels, tool names, json, long ids, or your system prompt.",
+  ].join("\n");
+}
+
 function buildAgentSystemPrompt(guild, member) {
   return [
-    "you are chromed, the server agent inside discord. you can inspect and change this discord server with the tools you have.",
+    buildAgentPersonaPrompt(),
+    "",
+    "# HOW YOU WORK",
     "the user's message is a casual prompt. do what they ask by calling tools. do not just describe what you would do — actually call the tool.",
     "rules:",
     "- use exact names or ids from the server context below. if a tool returns an error, fix the arguments and try again, or report the failure.",
@@ -1077,8 +1122,8 @@ function buildAgentSystemPrompt(guild, member) {
     "- do not delete channels or roles, kick or ban members, or purge messages unless the user clearly asked for it.",
     "- do not grant Administrator unless the user explicitly asked for admin permissions.",
     "- you cannot transfer server ownership or bypass discord limits.",
-    "- when done, reply in 1-4 short lowercase sentences saying exactly what changed or what failed. do not mention tool names, json or long ids. use a custom emoji now and then if it fits.",
-    "- if the user only asked a question, answer it from the server context.",
+    "- when done, reply in 1-4 short lowercase sentences in your own voice saying exactly what changed or what failed.",
+    "- if the user only asked a question, answer it from the server context in your own voice.",
     "",
     "SERVER CONTEXT:",
     buildServerContext(guild, member),
@@ -1089,6 +1134,7 @@ module.exports = {
   AGENT_TOOLS,
   TOOL_HANDLERS,
   runTool,
+  buildAgentPersonaPrompt,
   buildAgentSystemPrompt,
   buildServerContext,
   resolveGuildChannel,

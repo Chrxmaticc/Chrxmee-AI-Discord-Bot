@@ -32,7 +32,7 @@ const V2_E = MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral;
 const WARNING_TEXT =
   'chromed can make mistakes and may fuck your server up. please make your prompts richer because chromed WILL mess up on poor prompts and 10% in general. you can undo any fixes by saying "undo what I said."';
 
-const UNDO_RE = /^\s*(?:yo\s+)?(?:chromed[,\s]+)?(?:please\s+)?(?:undo|revert|roll\s*back)(?:\s+(?:what\s+i\s+(?:said|did|asked)|that|it|this|everything|the\s+last(?:\s+(?:change|fix|thing|one|edit))?|last(?:\s+(?:change|fix|thing|one|edit))?|my\s+last\s+\w+))?(?:\s+please)?[\s.!,]*$/i;
+const UNDO_RE = runner.UNDO_RE; // shared with chat pings in events/messageCreate.js
 
 function truncate(text, max = 180) {
   const str = String(text || "");
@@ -118,8 +118,25 @@ async function handleAI(interaction, client) {
     return sendText(interaction, res.lines.join("\n"));
   }
 
+  /* live progress while the agent works */
+  let progressChain = Promise.resolve();
+  let lastProgressAt = 0;
+  const onProgress = (p) => {
+    const latest = p?.actions?.slice(-3).join("; ");
+    if (!latest) return;
+    const now = Date.now();
+    if (now - lastProgressAt < 1200) return;
+    lastProgressAt = now;
+    progressChain = progressChain
+      .then(() => interaction.editReply({
+        content: stripMassPings(`-# on it... ${latest}`).slice(0, 1900),
+        allowedMentions: NO_MENTIONS,
+      }))
+      .catch(() => {});
+  };
+
   try {
-    const out = await runner.runAgent({ guild, member, prompt });
+    const out = await runner.runAgent({ guild, member, prompt, onProgress });
     let text = String(out.text || "nothing changed.").trim();
     if (out.undo?.length) {
       state.pushRun(client, guild.id, {
@@ -131,8 +148,10 @@ async function handleAI(interaction, client) {
       });
       text += `\n-# say "undo what I said" or use \`/agent undo\` to undo this.`;
     }
+    await progressChain;
     return sendText(interaction, text);
   } catch (err) {
+    await progressChain;
     console.error("[agent]", err.message);
     return replyEmbed(
       interaction,
@@ -215,7 +234,7 @@ async function handleVerify(interaction, client) {
     .addTextDisplayComponents(new TextDisplayBuilder().setContent(`## ${E.success} agent verified`))
     .addTextDisplayComponents(new TextDisplayBuilder().setContent(
       `agent is now on for admins and: ${list}\n` +
-      `use \`/agent ai prompt:...\` to tell chromed what to change.\n` +
+      `use \`/agent ai prompt:...\` or just ping me in chat like \`@chromed make me a channel\`.\n` +
       `undo with \`/agent undo\` or just say "undo what I said".`
     ));
   return interaction.editReply({ components: [done], flags: V2_E }).catch(() => {});
@@ -265,7 +284,7 @@ async function handleStatus(interaction, client) {
       { name: "roles allowed", value: roles },
       { name: "last change", value: last ? `${truncate(last.prompt, 80)} · <t:${Math.floor(last.at / 1000)}:R>` : "none" }
     )
-    .setFooter({ text: "admins and the server owner can always use /agent ai" });
+    .setFooter({ text: "admins and the server owner can always use /agent ai or ping chromed in chat" });
 
   return interaction.editReply({ embeds: [embed] }).catch(() => {});
 }
@@ -294,7 +313,7 @@ async function handleDisable(interaction, client) {
 module.exports = {
   data: new SlashCommandBuilder()
     .setName("agent")
-    .setDescription("chromed's server agent — it can actually change your server")
+    .setDescription("chromed's server agent — change your server with /agent ai or by pinging chromed")
     .setContexts([0, 1, 2])
     .setIntegrationTypes([0, 1])
     .addSubcommand(sub =>

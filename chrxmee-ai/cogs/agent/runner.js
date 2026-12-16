@@ -1,17 +1,69 @@
-// cogs/agent/runner.js — model + tool loop, plus undo.
+// cogs/agent/runner.js — model + tool loop, live final reply, plus undo.
 
 const { agentChat } = require("./llm");
-const { callAI } = require("../../events/messageCreate");
-const { AGENT_TOOLS, runTool, undoAction, buildAgentSystemPrompt } = require("./tools");
+const {
+  AGENT_TOOLS,
+  runTool,
+  undoAction,
+  buildAgentSystemPrompt,
+  buildAgentPersonaPrompt,
+} = require("./tools");
 
 const MAX_ROUNDS = 6;
 const MAX_TOOL_CALLS = 24;
 
-async function runAgent({ guild, member, prompt }) {
+/* natural-language undo: "undo what I said" — shared by /agent ai and chat pings */
+const UNDO_RE = /^\s*(?:yo\s+)?(?:chromed[,\s]+)?(?:please\s+)?(?:undo|revert|roll\s*back)(?:\s+(?:what\s+i\s+(?:said|did|asked)|that|it|this|everything|the\s+last(?:\s+(?:change|fix|thing|one|edit))?|last(?:\s+(?:change|fix|thing|one|edit))?|my\s+last\s+\w+))?(?:\s+please)?[\s.!,]*$/i;
+
+/* loaded lazily so events/messageCreate.js can lazy-require this file without a cycle */
+function getCallAI() {
+  try {
+    return require("../../events/messageCreate").callAI || null;
+  } catch {
+    return null;
+  }
+}
+
+function doneLine(actions) {
+  return `done — ${actions.slice(0, 8).join("; ")}${actions.length > 8 ? ` (+${actions.length - 8} more)` : ""}`;
+}
+
+/* live AI final reply: same chromed persona, generated from what actually happened */
+async function writeLiveReply({ prompt, actions, results = [], notes = [] }) {
+  const callAI = getCallAI();
+  if (!callAI || !actions.length) return "";
+  try {
+    const system =
+      `${buildAgentPersonaPrompt()}\n\n# FINAL REPLY\n` +
+      "you already ran the tools and changed the server. write ONLY chromed's short reply to the user now: 1-3 lowercase sentences in your voice saying what actually happened. do not mention tool names, json or long ids. use a custom emoji if it fits.";
+    const lines = [`what changed: ${actions.slice(0, 12).join("; ")}`];
+    if (notes.length) lines.push(`what failed: ${notes.slice(0, 6).join("; ")}`);
+    if (results.length) lines.push(`details: ${results.slice(-6).join(" | ").slice(0, 1000)}`);
+    const user =
+      `user asked: ${String(prompt || "").slice(0, 500)}\n` +
+      `${lines.join("\n")}\n` +
+      "write chromed's reply now.";
+    const text = await callAI(
+      "agent",
+      [
+        { role: "system", content: system },
+        { role: "user", content: user },
+      ],
+      0.75,
+      300
+    );
+    return String(text || "").trim().slice(0, 1500);
+  } catch {
+    return "";
+  }
+}
+
+async function runAgent({ guild, member, prompt, onProgress }) {
+  const cleanPrompt = String(prompt || "").slice(0, 1500);
   const system = buildAgentSystemPrompt(guild, member);
   const messages = [
     { role: "system", content: system },
-    { role: "user", content: String(prompt || "").slice(0, 1500) },
+    { role: "user", content: cleanPrompt },
   ];
 
   const actions = [];
@@ -21,10 +73,17 @@ async function runAgent({ guild, member, prompt }) {
   let toolCallsUsed = 0;
   let modelError = null;
 
+  const emit = () => {
+    if (typeof onProgress !== "function") return;
+    try {
+      onProgress({ actions: [...actions], results: [...results], undoCount: undo.length });
+    } catch {}
+  };
+
   for (let round = 0; round < MAX_ROUNDS; round++) {
     let res;
     try {
-      res = await agentChat(messages, { tools: AGENT_TOOLS, temperature: 0.3, maxTokens: 1024 });
+      res = await agentChat(messages, { tools: AGENT_TOOLS, temperature: 0.4, maxTokens: 1024 });
     } catch (err) {
       modelError = err;
       break;
@@ -65,6 +124,7 @@ async function runAgent({ guild, member, prompt }) {
               : { ok: false, error: out.error }
           ),
         });
+        emit();
       }
       continue;
     }
@@ -73,17 +133,32 @@ async function runAgent({ guild, member, prompt }) {
     break;
   }
 
+  /* the model ran tools but never wrote a final message: let the live ai say it in chromed's voice */
   if (!finalText && actions.length) {
-    finalText = `done — ${actions.slice(0, 8).join("; ")}${actions.length > 8 ? ` (+${actions.length - 8} more)` : ""}`;
+    const notes = results.filter(r => String(r).startsWith("failed "));
+    finalText = await writeLiveReply({ prompt: cleanPrompt, actions, results, notes });
+    if (!finalText) finalText = doneLine(actions);
   }
 
   /* the model answered without calling any tool on a change request:
      ask for a json plan instead and run that */
   if (!actions.length && !undo.length && !modelError && looksLikeChangeRequest(prompt)) {
-    const fallback = await fallbackPlan({ system, prompt, guild, member });
+    const fallback = await fallbackPlan({ system, prompt: cleanPrompt, guild, member, onProgress });
     if (fallback.actions.length || fallback.text) {
+      let text = fallback.text;
+      if (!text && fallback.actions.length) {
+        text = await writeLiveReply({
+          prompt: cleanPrompt,
+          actions: fallback.actions,
+          results: fallback.results || [],
+          notes: fallback.notes || [],
+        });
+      }
+      if (!text) {
+        text = fallback.actions.length ? doneLine(fallback.actions) : (finalText || "nothing changed.");
+      }
       return {
-        text: fallback.text || finalText || "nothing changed.",
+        text,
         actions: fallback.actions,
         undo: fallback.undo,
       };
@@ -91,9 +166,22 @@ async function runAgent({ guild, member, prompt }) {
   }
 
   if (!finalText && !actions.length && modelError) {
-    const fallback = await fallbackPlan({ system, prompt, guild, member });
+    const fallback = await fallbackPlan({ system, prompt: cleanPrompt, guild, member, onProgress });
     if (fallback.text || fallback.actions.length) {
-      return { text: fallback.text, actions: fallback.actions, undo: fallback.undo };
+      let text = fallback.text;
+      if (!text && fallback.actions.length) {
+        text = await writeLiveReply({
+          prompt: cleanPrompt,
+          actions: fallback.actions,
+          results: fallback.results || [],
+          notes: fallback.notes || [],
+        });
+      }
+      return {
+        text: text || (fallback.actions.length ? doneLine(fallback.actions) : "nothing changed."),
+        actions: fallback.actions,
+        undo: fallback.undo,
+      };
     }
     throw modelError;
   }
@@ -110,27 +198,35 @@ function looksLikeChangeRequest(prompt) {
 }
 
 /* fallback when providers reject the native tool schema: ask for a json plan instead */
-async function fallbackPlan({ system, prompt, guild, member }) {
+async function fallbackPlan({ system, prompt, guild, member, onProgress } = {}) {
+  const callAI = getCallAI();
+  if (!callAI) return { text: "", actions: [], undo: [], results: [], notes: [] };
+
   const toolList = AGENT_TOOLS.map(t => {
     const props = Object.keys(t.function.parameters.properties || {}).join(", ");
     return `- ${t.function.name}(${props})`;
   }).join("\n");
 
-  const planSystem =
-    `${system}\n\n# FALLBACK MODE\n` +
+  const rawSystem = String(system || "");
+  const ctxAt = rawSystem.indexOf("SERVER CONTEXT:");
+  const head = ctxAt >= 0 ? rawSystem.slice(0, ctxAt) : rawSystem;
+  const serverCtx = ctxAt >= 0 ? rawSystem.slice(ctxAt, ctxAt + 6500) : "";
+  const planPrompt = (
+    `${head}\n\n${serverCtx}\n\n# FALLBACK MODE\n` +
     `the native tool interface is unavailable. reply with ONLY compact json of the form:\n` +
-    `{"actions":[{"tool":"tool_name","args":{...}}],"reply":"short answer"}\n` +
+    `{"actions":[{"tool":"tool_name","args":{...}}],"reply":"short answer in chromed's voice"}\n` +
     `use an empty actions array if this is just a question, and put your answer in "reply".\n` +
-    `tools:\n${toolList}`;
+    `tools:\n${toolList}`
+  ).slice(0, 14000);
 
   let raw;
   try {
     raw = await callAI("genius", [
-      { role: "system", content: planSystem.slice(0, 14000) },
+      { role: "system", content: planPrompt },
       { role: "user", content: String(prompt || "").slice(0, 1500) },
-    ], 0.2, 700);
+    ], 0.3, 700);
   } catch {
-    return { text: "", actions: [], undo: [] };
+    return { text: "", actions: [], undo: [], results: [], notes: [] };
   }
 
   const match = String(raw || "").match(/\{[\s\S]*\}/);
@@ -139,12 +235,13 @@ async function fallbackPlan({ system, prompt, guild, member }) {
     try { plan = JSON.parse(match[0]); } catch {}
   }
   if (!plan || typeof plan !== "object") {
-    return { text: String(raw || "").trim(), actions: [], undo: [] };
+    return { text: String(raw || "").trim(), actions: [], undo: [], results: [], notes: [] };
   }
 
   const actions = [];
   const undo = [];
   const notes = [];
+  const results = [];
   const list = Array.isArray(plan.actions) ? plan.actions.slice(0, 12) : [];
   for (const item of list) {
     const name = item?.tool || item?.name;
@@ -154,15 +251,22 @@ async function fallbackPlan({ system, prompt, guild, member }) {
     if (out.ok) {
       if (out.summary) actions.push(out.summary);
       if (out.undo?.length) undo.push(...out.undo);
+      results.push(out.summary || out.result);
     } else {
       notes.push(`failed ${name}: ${out.error}`);
+    }
+    if (typeof onProgress === "function") {
+      try { onProgress({ actions: [...actions], results: [...results] }); } catch {}
     }
   }
 
   let text = String(plan.reply || "").trim();
-  if (!text && actions.length) text = `done — ${actions.slice(0, 8).join("; ")}`;
+  if (!text && actions.length) {
+    text = await writeLiveReply({ prompt, actions, results, notes });
+  }
+  if (!text && actions.length) text = doneLine(actions);
   if (!text && notes.length) text = notes.slice(0, 3).join("\n");
-  return { text, actions, undo };
+  return { text, actions, undo, results, notes };
 }
 
 async function undoLastRun({ client, guild, state }) {
@@ -184,4 +288,12 @@ async function undoLastRun({ client, guild, state }) {
   return { ok: true, run, lines };
 }
 
-module.exports = { runAgent, undoLastRun, looksLikeChangeRequest, MAX_ROUNDS, MAX_TOOL_CALLS };
+module.exports = {
+  runAgent,
+  undoLastRun,
+  writeLiveReply,
+  looksLikeChangeRequest,
+  UNDO_RE,
+  MAX_ROUNDS,
+  MAX_TOOL_CALLS,
+};
