@@ -1012,7 +1012,7 @@ async function handleAgentPing(message, client) {
   };
 
   try {
-    const out = await runner.runAgent({ guild, member, prompt: clean, onProgress });
+    const out = await runner.runAgent({ guild, member, prompt: clean, verified: Boolean(cfg.verified), onProgress });
     let text = String(out.text || "nothing changed.").trim();
     if (out.undo?.length) {
       state.pushRun(client, guild.id, {

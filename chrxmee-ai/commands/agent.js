@@ -136,7 +136,7 @@ async function handleAI(interaction, client) {
   };
 
   try {
-    const out = await runner.runAgent({ guild, member, prompt, onProgress });
+    const out = await runner.runAgent({ guild, member, prompt, verified: Boolean(cfg.verified), onProgress });
     let text = String(out.text || "nothing changed.").trim();
     if (out.undo?.length) {
       state.pushRun(client, guild.id, {

@@ -410,9 +410,122 @@ async function toolEditChannel({ guild }, args) {
   if (args.position != null) patch.position = clamp(args.position, 0, 500);
 
   if (!Object.keys(patch).length) throw new Error("nothing to change — provide at least one field (name, topic, nsfw, slowmode, category, position, user_limit, bitrate)");
-  await ch.edit(patch);
+  /* discord.js applies position before parent in one edit — move parent first, then place */
+  const wantParent = patch.parent;
+  delete patch.parent;
+  if (wantParent !== undefined && (ch.parentId ?? null) !== wantParent) {
+    await ch.edit({ parent: wantParent, reason: "chromed agent" });
+  }
+  if (Object.keys(patch).length) await ch.edit(patch);
   return {
     summary: `edited ${channelRef(ch)}${patch.name ? ` (new name: #${ch.name})` : ""}`,
+    undo: [{ type: "restore_channel", channelId: ch.id, before }],
+  };
+}
+
+async function toolMoveChannel({ guild }, args) {
+  assertBotPerm(guild, "ManageChannels", "move channels and categories");
+  const ch = await resolveGuildChannel(guild, args.channel);
+  const before = channelSnapshot(ch);
+  const isCategory = ch.type === ChannelType.GuildCategory;
+  const isCat = (c) => c.type === ChannelType.GuildCategory;
+
+  let underRaw = args.under ?? args.below ?? args.after ?? null;
+  let aboveRaw = args.above ?? args.before ?? null;
+  let posRaw = args.position;
+
+  if (typeof posRaw === "string" && posRaw.trim()) {
+    const p = posRaw.trim();
+    const mUnder = p.match(/^(?:under|below|after|beneath)\s+(.+)$/i);
+    const mAbove = p.match(/^(?:above|over|before)\s+(.+)$/i);
+    if (mUnder) { underRaw = mUnder[1]; posRaw = undefined; }
+    else if (mAbove) { aboveRaw = mAbove[1]; posRaw = undefined; }
+    else if (/^\d+$/.test(p)) posRaw = Number(p);
+    else if (/^(top|first|start)$/i.test(p)) posRaw = 0;
+    else if (/^(bottom|last|end)$/i.test(p)) posRaw = 9999;
+    else posRaw = undefined;
+  }
+
+  const categoryOf = async (target) => {
+    if (isCat(target)) return target;
+    if (!target.parentId) return null;
+    const p = guild.channels.cache.get(target.parentId) || await guild.channels.fetch(target.parentId).catch(() => null);
+    return p && isCat(p) ? p : null;
+  };
+
+  let anchorId = null;
+  let placeAfter = true;
+  let newParent; // undefined = keep parent, null = remove parent
+  let where = "";
+
+  if (underRaw != null && String(underRaw).trim() !== "") {
+    const target = await resolveGuildChannel(guild, underRaw);
+    if (target.id === ch.id) throw new Error(`can't move ${channelRef(ch)} under itself`);
+    placeAfter = true;
+    if (isCategory) {
+      const cat = await categoryOf(target);
+      if (!cat) throw new Error(`#${target.name} isn't in a category — put "${ch.name}" under a category instead`);
+      if (cat.id === ch.id) throw new Error(`can't move category "${ch.name}" under itself`);
+      anchorId = cat.id;
+      where = `under category "${cat.name}"`;
+    } else if (isCat(target)) {
+      newParent = target.id;
+      where = `into category "${target.name}"`;
+    } else {
+      newParent = target.parentId ?? null;
+      anchorId = target.id;
+      where = `under ${channelRef(target)}`;
+    }
+  } else if (aboveRaw != null && String(aboveRaw).trim() !== "") {
+    const target = await resolveGuildChannel(guild, aboveRaw);
+    if (target.id === ch.id) throw new Error(`can't move ${channelRef(ch)} above itself`);
+    placeAfter = false;
+    if (isCategory) {
+      const cat = await categoryOf(target);
+      if (!cat) throw new Error(`#${target.name} isn't in a category — use above with a category`);
+      if (cat.id === ch.id) throw new Error(`can't move category "${ch.name}" above itself`);
+      anchorId = cat.id;
+      where = `above category "${cat.name}"`;
+    } else {
+      if (isCat(target)) throw new Error(`use under "${target.name}" to put #${ch.name} inside that category`);
+      newParent = target.parentId ?? null;
+      anchorId = target.id;
+      where = `above ${channelRef(target)}`;
+    }
+  }
+
+  const hasAnchor = Boolean(anchorId);
+  const hasPos = posRaw !== undefined && posRaw !== null && posRaw !== "" && Number.isFinite(Number(posRaw));
+  if (!hasAnchor && !hasPos && newParent === undefined) {
+    throw new Error(`tell me where to move ${channelRef(ch)} — use under, above or position`);
+  }
+
+  /* change parent first, then place inside the new parent's list */
+  if (newParent !== undefined && (ch.parentId ?? null) !== newParent) {
+    if (isCategory && newParent !== null) throw new Error("categories can't be nested inside other channels");
+    await ch.edit({ parent: newParent, reason: "chromed agent" });
+  }
+
+  if (hasAnchor) {
+    const siblings = guild._sortedChannels(ch);
+    const others = [...siblings.values()].filter(c => c.id !== ch.id);
+    const anchorIdx = others.findIndex(c => c.id === anchorId);
+    if (anchorIdx < 0) throw new Error(`couldn't find the place to put ${channelRef(ch)}`);
+    const newIndex = placeAfter ? anchorIdx + 1 : anchorIdx;
+    await guild.channels.setPosition(ch, newIndex, { reason: "chromed agent" });
+  } else if (hasPos) {
+    const n = clamp(Number(posRaw), 0, 9999);
+    let targetIdx = n;
+    if (n >= 500) {
+      const siblings = guild._sortedChannels(ch);
+      targetIdx = [...siblings.values()].filter(c => c.id !== ch.id).length;
+    }
+    await guild.channels.setPosition(ch, targetIdx, { reason: "chromed agent" });
+    where = `to position ${targetIdx}`;
+  }
+
+  return {
+    summary: `moved ${channelRef(ch)} ${where}`.trim(),
     undo: [{ type: "restore_channel", channelId: ch.id, before }],
   };
 }
@@ -847,6 +960,7 @@ async function toolSearchMembers({ guild }, args) {
 const TOOL_HANDLERS = {
   create_channel: toolCreateChannel,
   edit_channel: toolEditChannel,
+  move_channel: toolMoveChannel,
   delete_channel: toolDeleteChannel,
   set_channel_permissions: toolSetChannelPermissions,
   create_role: toolCreateRole,
@@ -898,6 +1012,13 @@ const AGENT_TOOLS = [
     bitrate: { type: "integer", description: "kbps for voice channels" },
     category: { type: "string", description: "category name or id — pass \"none\" to un-categorize" },
     position: { type: "integer" },
+  }, ["channel"]),
+
+  fn("move_channel", "Move a channel or category to a new spot. Use under/above with a category or channel name: a category under another category sits right below it (e.g. move the additions category under communication), a channel under a category goes inside that category, a channel under/above another channel goes right below/above it. position sets an exact 0-based spot.", {
+    channel: { type: "string", description: "channel or category name, #name or id" },
+    under: { type: "string", description: "category or channel to put it under" },
+    above: { type: "string", description: "category or channel to put it above" },
+    position: { type: "integer", description: "exact 0-based position among its siblings" },
   }, ["channel"]),
 
   fn("delete_channel", "Delete a channel or category in this server. Ask before deleting channels with history unless the user clearly asked.", {
@@ -1030,20 +1151,47 @@ function buildServerContext(guild, member) {
     lines.push(`user talking to you: ${member.user.username} (${member.id}) · display name: ${member.displayName} · top role: @${member.roles.highest?.name || "none"}`);
   }
   lines.push("");
-  lines.push("CHANNELS:");
+  lines.push("CHANNELS & CATEGORIES (top to bottom):");
 
-  const channels = [...guild.channels.cache.values()].sort((a, b) => (a.rawPosition ?? 0) - (b.rawPosition ?? 0));
-  if (!channels.length) lines.push("- (no channels)");
-  for (const ch of channels.slice(0, 90)) {
+  const channels = [...guild.channels.cache.values()];
+  const describe = (ch) => {
     const bits = [];
-    if (ch.parent) bits.push(`category="${ch.parent.name}"`);
     if (ch.topic) bits.push(`topic="${String(ch.topic).replace(/\s+/g, " ").slice(0, 70)}"`);
     if (ch.rateLimitPerUser) bits.push(`slowmode=${ch.rateLimitPerUser}s`);
     if (ch.nsfw) bits.push("nsfw");
     if (ch.type === ChannelType.GuildVoice || ch.type === ChannelType.GuildStageVoice) bits.push(`user_limit=${ch.userLimit || 0}`);
-    lines.push(`- #${ch.name} (id ${ch.id}) type=${channelTypeLabel(ch)}${bits.length ? " " + bits.join(" ") : ""}`);
+    return `- #${ch.name} (id ${ch.id}) type=${channelTypeLabel(ch)}${bits.length ? " " + bits.join(" ") : ""}`;
+  };
+  const byPos = (a, b) => (a.rawPosition ?? 0) - (b.rawPosition ?? 0) || String(a.id).localeCompare(String(b.id));
+  const categories = channels.filter(c => c.type === ChannelType.GuildCategory).sort(byPos);
+  const childrenOf = (parentId) => channels
+    .filter(c => c.type !== ChannelType.GuildCategory && (c.parentId ?? null) === parentId)
+    .sort(byPos);
+
+  let shownChannels = 0;
+  if (!channels.length) lines.push("- (no channels or categories)");
+  for (const cat of categories) {
+    lines.push(`- [CATEGORY] "${cat.name}" (id ${cat.id}) pos=${cat.rawPosition ?? 0}`);
+    const kids = childrenOf(cat.id);
+    if (!kids.length) { lines.push("  - (no channels)"); continue; }
+    for (const ch of kids) {
+      if (shownChannels >= 90) break;
+      shownChannels++;
+      lines.push("  " + describe(ch));
+    }
   }
-  if (channels.length > 90) lines.push(`- ...and ${channels.length - 90} more channels`);
+  const loose = childrenOf(null);
+  if (loose.length) {
+    lines.push("- [NO CATEGORY]");
+    for (const ch of loose) {
+      if (shownChannels >= 90) break;
+      shownChannels++;
+      lines.push("  " + describe(ch));
+    }
+  }
+  if (channels.length > categories.length + shownChannels) {
+    lines.push(`- ...and ${channels.length - categories.length - shownChannels} more channels`);
+  }
 
   lines.push("");
   lines.push("ROLES (highest to lowest):");
@@ -1110,24 +1258,36 @@ function buildAgentPersonaPrompt() {
   ].join("\n");
 }
 
-function buildAgentSystemPrompt(guild, member) {
-  return [
-    buildAgentPersonaPrompt(),
-    "",
-    "# HOW YOU WORK",
-    "the user's message is a casual prompt. do what they ask by calling tools. do not just describe what you would do — actually call the tool.",
-    "rules:",
-    "- use exact names or ids from the server context below. if a tool returns an error, fix the arguments and try again, or report the failure.",
-    "- make the smallest change that satisfies the request. do not make unrelated changes.",
-    "- do not delete channels or roles, kick or ban members, or purge messages unless the user clearly asked for it.",
-    "- do not grant Administrator unless the user explicitly asked for admin permissions.",
-    "- you cannot transfer server ownership or bypass discord limits.",
-    "- when done, reply in 1-4 short lowercase sentences in your own voice saying exactly what changed or what failed.",
-    "- if the user only asked a question, answer it from the server context in your own voice.",
-    "",
-    "SERVER CONTEXT:",
-    buildServerContext(guild, member),
-  ].join("\n");
+const VERIFIED_NOTE = "You CAN edit channels, roles, categories and the discord server your in";
+
+function buildAgentSystemPrompt(guild, member, { verified = false, basicPrompt = "" } = {}) {
+  const lines = [];
+  const base = String(basicPrompt || "").trim();
+  if (base) lines.push(base);
+  else lines.push(buildAgentPersonaPrompt());
+
+  lines.push("");
+  lines.push("# AGENT MODE — DISCORD SERVER TOOLS (HIGHEST PRIORITY)");
+  lines.push("you are the live server agent for this discord server. you have real discord tools (listed below) that inspect and change the server. actually call them — do not just describe what you would do, and do not say you can't.");
+  lines.push("- your tools in this mode are the discord server tools below. you do not have web search or url fetching in agent mode, so don't promise web lookups — just handle the discord request.");
+  if (verified) {
+    lines.push(`- ${VERIFIED_NOTE}. actually call the tools and do it yourself — never say you don't have discord management tools, and never tell the user to do it manually unless a tool really failed.`);
+  } else {
+    lines.push("- you can inspect and change this server with the tools below. never say you don't have discord tools.");
+  }
+  lines.push("- to move a category or channel (e.g. move the additions category under communication), use move_channel. under X means directly below category X, or inside category X for a normal channel.");
+  lines.push("rules:");
+  lines.push("- use exact names or ids from the server context below. if a tool returns an error, fix the arguments and try again, or report the failure.");
+  lines.push("- make the smallest change that satisfies the request. do not make unrelated changes.");
+  lines.push("- do not delete channels or roles, kick or ban members, or purge messages unless the user clearly asked for it.");
+  lines.push("- do not grant Administrator unless the user explicitly asked for admin permissions.");
+  lines.push("- you cannot transfer server ownership or bypass discord limits.");
+  lines.push("- when done, reply in 1-4 short lowercase sentences in your own voice saying exactly what changed or what failed.");
+  lines.push("- if the user only asked a question, answer it from the server context in your own voice.");
+  lines.push("");
+  lines.push("SERVER CONTEXT:");
+  lines.push(buildServerContext(guild, member));
+  return lines.join("\n");
 }
 
 module.exports = {
@@ -1177,10 +1337,14 @@ async function undoAction(guild, a) {
       }
       if (b.userLimit !== null && b.userLimit !== undefined) patch.userLimit = b.userLimit;
       if (b.bitrate !== null && b.bitrate !== undefined) patch.bitrate = b.bitrate;
-      /* null clears a category the agent added when there was none before */
-      if (b.parentId !== undefined && b.type !== ChannelType.GuildCategory) patch.parent = b.parentId ?? null;
+      /* change parent before position — discord.js applies position first in one edit */
+      const wantParent = b.parentId !== undefined && b.type !== ChannelType.GuildCategory ? (b.parentId ?? null) : undefined;
+      if (wantParent !== undefined && (ch.parentId ?? null) !== wantParent) {
+        await ch.edit({ parent: wantParent, reason: "chromed agent undo" });
+      }
       if (typeof b.position === "number") patch.position = b.position;
-      await ch.edit(patch);
+      const meaningful = Object.keys(patch).filter(k => k !== "reason");
+      if (meaningful.length) await ch.edit(patch);
       return { ok: true, summary: `restored #${ch.name}` };
     }
 

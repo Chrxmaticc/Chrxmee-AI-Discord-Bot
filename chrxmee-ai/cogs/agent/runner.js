@@ -24,6 +24,17 @@ function getCallAI() {
   }
 }
 
+/* chromed's full basic prompt (same one the normal /ai chat uses) */
+function getBasicPrompt() {
+  try {
+    const mc = require("../../events/messageCreate");
+    if (typeof mc.buildSystemPrompt === "function") {
+      return mc.buildSystemPrompt("agent", "unfiltered", "", "", false, null);
+    }
+  } catch {}
+  return "";
+}
+
 function doneLine(actions) {
   return `done — ${actions.slice(0, 8).join("; ")}${actions.length > 8 ? ` (+${actions.length - 8} more)` : ""}`;
 }
@@ -58,9 +69,12 @@ async function writeLiveReply({ prompt, actions, results = [], notes = [] }) {
   }
 }
 
-async function runAgent({ guild, member, prompt, onProgress }) {
+async function runAgent({ guild, member, prompt, verified = false, onProgress }) {
   const cleanPrompt = String(prompt || "").slice(0, 1500);
-  const system = buildAgentSystemPrompt(guild, member);
+  const system = buildAgentSystemPrompt(guild, member, {
+    verified: Boolean(verified),
+    basicPrompt: getBasicPrompt(),
+  });
   const messages = [
     { role: "system", content: system },
     { role: "user", content: cleanPrompt },
@@ -191,7 +205,7 @@ async function runAgent({ guild, member, prompt, onProgress }) {
 }
 
 /* rough check: does the prompt ask for a server change? */
-const CHANGE_RE = /\b(change|rename|create|make|add|delete|remove|set|move|edit|update|give|take|assign|kick|ban|unban|timeout|mute|unmute|nickname|purge|clear|lock|unlock|hide|show|invite|slowmode|nsfw|allow|deny|disable|enable|turn|put|switch|revert|undo|reset|wipe|fix|organize|reorganize|setup|archive|unarchive|pin|unpin|restrict|permit|grant|revoke)\b/i;
+const CHANGE_RE = /\b(change|rename|create|make|add|delete|remove|set|move|edit|update|give|take|assign|kick|ban|unban|timeout|mute|unmute|nickname|purge|clear|lock|unlock|hide|show|invite|slowmode|nsfw|allow|deny|disable|enable|turn|put|switch|revert|undo|reset|wipe|fix|organize|reorganize|setup|archive|unarchive|pin|unpin|restrict|permit|grant|revoke|sort|reorder|swap|bump|bring|under|below|above|higher|lower|position)\b/i;
 
 function looksLikeChangeRequest(prompt) {
   return CHANGE_RE.test(String(prompt || ""));
@@ -210,14 +224,16 @@ async function fallbackPlan({ system, prompt, guild, member, onProgress } = {}) 
   const rawSystem = String(system || "");
   const ctxAt = rawSystem.indexOf("SERVER CONTEXT:");
   const head = ctxAt >= 0 ? rawSystem.slice(0, ctxAt) : rawSystem;
-  const serverCtx = ctxAt >= 0 ? rawSystem.slice(ctxAt, ctxAt + 6500) : "";
-  const planPrompt = (
-    `${head}\n\n${serverCtx}\n\n# FALLBACK MODE\n` +
+  const serverCtx = ctxAt >= 0 ? rawSystem.slice(ctxAt) : "";
+  const fallbackBlock =
+    `\n\n# FALLBACK MODE\n` +
     `the native tool interface is unavailable. reply with ONLY compact json of the form:\n` +
     `{"actions":[{"tool":"tool_name","args":{...}}],"reply":"short answer in chromed's voice"}\n` +
-    `use an empty actions array if this is just a question, and put your answer in "reply".\n` +
-    `tools:\n${toolList}`
-  ).slice(0, 14000);
+    `if the user asked to change, move, create, edit or delete anything on the server, actions MUST NOT be empty — pick the right tool and args from the server context.\n` +
+    `use an empty actions array only if this is just a question, and put your answer in "reply".\n` +
+    `tools:\n${toolList}`;
+  const budget = Math.max(2500, 22000 - head.length - fallbackBlock.length);
+  const planPrompt = `${head}\n\n${serverCtx.slice(0, budget)}${fallbackBlock}`.slice(0, 24000);
 
   let raw;
   try {
