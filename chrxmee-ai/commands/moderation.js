@@ -38,9 +38,11 @@ async function ackModal(sub) {
   try { await sub.deferReply({ flags: 64 }); await sub.deleteReply(); } catch {}
 }
 
-function awaitNext(interaction, userId, time = 60000) {
+async function awaitNext(interaction, userId, time = 60000) {
+  let msg;
+  try { msg = await interaction.fetchReply(); } catch { return null; }
   return new Promise(resolve => {
-    const col = interaction.createMessageComponentCollector({ time, max: 1, filter: i => i.user.id === userId });
+    const col = msg.createMessageComponentCollector({ time, max: 1, filter: i => i.user.id === userId });
     col.on('collect', i => resolve(i));
     col.on('end', (_, reason) => { if (reason === 'time') resolve(null); });
   });
@@ -152,13 +154,13 @@ module.exports = {
     const guildId = interaction.guild.id;
 
     if (sub === 'enable' || sub === 'disable') {
-      await interaction.deferReply({ flags: V2_E });
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
       store.updateConfig(guildId, { enabled: sub === 'enable' });
       return interaction.editReply({ components: [okBox(`moderation ${sub === 'enable' ? 'enabled' : 'disabled'}.`)], flags: V2_E });
     }
 
     if (sub === 'stats') {
-      await interaction.deferReply({ flags: V2_E });
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
       const s = store.stats(guildId);
       const c = new ContainerBuilder().setAccentColor(0x5b7fd4);
       c.addTextDisplayComponents(new TextDisplayBuilder().setContent(`## ${E.compass} moderation stats`));
@@ -174,7 +176,7 @@ module.exports = {
     }
 
     if (sub === 'watchlist') {
-      await interaction.deferReply({ flags: V2_E });
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
       const list = store.listWatchlist(guildId);
       if (!list.length) return interaction.editReply({ components: [errBox('watchlist empty.')], flags: V2_E });
       const lines = list.map(w => `<@${w.userId}> · *${w.reason.slice(0, 60)}* · <t:${Math.floor(w.at / 1000)}:R>`);
@@ -188,7 +190,7 @@ module.exports = {
     }
 
     if (sub === 'reset-config') {
-      await interaction.deferReply({ flags: V2_E });
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
       const row = new ActionRowBuilder().addComponents(
         new ButtonBuilder().setCustomId('rc_yes').setLabel('yes, wipe').setStyle(ButtonStyle.Danger),
         new ButtonBuilder().setCustomId('rc_no').setLabel('cancel').setStyle(ButtonStyle.Secondary),
@@ -207,11 +209,13 @@ module.exports = {
     }
 
     /* ── setup builder ── */
-    await interaction.deferReply({ flags: V2_E });
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     await interaction.editReply({ components: [buildMain(guildId)] }).catch(() => {});
     const redraw = (msg) => interaction.editReply({ components: [buildMain(guildId, msg)] }).catch(() => {});
 
-    const col = interaction.createMessageComponentCollector({ time: 900000, filter: i => i.user.id === userId });
+    const replyMsg = await interaction.fetchReply().catch(() => null);
+    if (!replyMsg) return;
+    const col = replyMsg.createMessageComponentCollector({ time: 900000, filter: i => i.user.id === userId });
 
     col.on('collect', async btn => {
       try {

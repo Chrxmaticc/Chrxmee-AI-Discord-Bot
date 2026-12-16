@@ -201,7 +201,7 @@ module.exports = {
       .addStringOption(o => o.setName('bet').setDescription('amount or "all"/"half"').setRequired(true).setMaxLength(12))),
 
   async execute(interaction) {
-    await interaction.deferReply({ flags: V2_E }).catch(() => {});
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral }).catch(() => {});
 
     /* self-attach the pool so we never need to touch the cog or ready.js */
     if (interaction.client?.pool) {

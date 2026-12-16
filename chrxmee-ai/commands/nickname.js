@@ -138,7 +138,7 @@ module.exports = {
     .addSubcommand(s => s.setName('undo').setDescription('restore nicknames from the last bulk operation')),
 
   async execute(interaction) {
-    await interaction.deferReply({ flags: V2_E }).catch(() => {});
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral }).catch(() => {});
 
     if (!interaction.memberPermissions?.has(PermissionsBitField.Flags.ManageNicknames)) {
       return interaction.editReply({ components: [errBox('manage nicknames permission required.')], flags: V2_E });

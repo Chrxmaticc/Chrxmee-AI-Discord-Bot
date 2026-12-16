@@ -94,7 +94,7 @@ module.exports = {
     .addSubcommand(s => s.setName('species').setDescription('list all species')),
 
   async execute(interaction) {
-    await interaction.deferReply({ flags: V2_E }).catch(() => {});
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral }).catch(() => {});
     if (interaction.client?.pool) {
       try { store.setPool(interaction.client.pool); } catch {}
     }

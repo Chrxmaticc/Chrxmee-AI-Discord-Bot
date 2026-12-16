@@ -77,6 +77,19 @@ async function runAgent({ guild, member, prompt }) {
     finalText = `done — ${actions.slice(0, 8).join("; ")}${actions.length > 8 ? ` (+${actions.length - 8} more)` : ""}`;
   }
 
+  /* the model answered without calling any tool on a change request:
+     ask for a json plan instead and run that */
+  if (!actions.length && !undo.length && !modelError && looksLikeChangeRequest(prompt)) {
+    const fallback = await fallbackPlan({ system, prompt, guild, member });
+    if (fallback.actions.length || fallback.text) {
+      return {
+        text: fallback.text || finalText || "nothing changed.",
+        actions: fallback.actions,
+        undo: fallback.undo,
+      };
+    }
+  }
+
   if (!finalText && !actions.length && modelError) {
     const fallback = await fallbackPlan({ system, prompt, guild, member });
     if (fallback.text || fallback.actions.length) {
@@ -87,6 +100,13 @@ async function runAgent({ guild, member, prompt }) {
 
   if (!finalText) finalText = "nothing changed.";
   return { text: finalText, actions, undo };
+}
+
+/* rough check: does the prompt ask for a server change? */
+const CHANGE_RE = /\b(change|rename|create|make|add|delete|remove|set|move|edit|update|give|take|assign|kick|ban|unban|timeout|mute|unmute|nickname|purge|clear|lock|unlock|hide|show|invite|slowmode|nsfw|allow|deny|disable|enable|turn|put|switch|revert|undo|reset|wipe|fix|organize|reorganize|setup|archive|unarchive|pin|unpin|restrict|permit|grant|revoke)\b/i;
+
+function looksLikeChangeRequest(prompt) {
+  return CHANGE_RE.test(String(prompt || ""));
 }
 
 /* fallback when providers reject the native tool schema: ask for a json plan instead */
@@ -164,4 +184,4 @@ async function undoLastRun({ client, guild, state }) {
   return { ok: true, run, lines };
 }
 
-module.exports = { runAgent, undoLastRun, MAX_ROUNDS, MAX_TOOL_CALLS };
+module.exports = { runAgent, undoLastRun, looksLikeChangeRequest, MAX_ROUNDS, MAX_TOOL_CALLS };

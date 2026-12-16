@@ -7,6 +7,23 @@ const { callAI } = require('../../tools');
 const spamBucket = new Map();  // `${guildId}:${userId}` -> [{ content, at }]
 const aiCache = new Map();     // `${guildId}:${content}` -> { value, at }
 const AI_CACHE_TTL = 10 * 60 * 1000;
+const aiRate = new Map();      // guildId -> [timestamps] of recent ai checks
+const aiInFlight = new Map();  // guildId -> number of ai checks running now
+const AI_RATE_WINDOW_MS = 10 * 1000;
+const AI_RATE_MAX = 8;         // max ai checks per guild per window
+const AI_INFLIGHT_MAX = 3;     // max ai checks running at once per guild
+
+function aiRateAllowed(guildId) {
+  const now = Date.now();
+  const arr = (aiRate.get(guildId) || []).filter(t => now - t < AI_RATE_WINDOW_MS);
+  if (arr.length >= AI_RATE_MAX) {
+    aiRate.set(guildId, arr);
+    return false;
+  }
+  arr.push(now);
+  aiRate.set(guildId, arr);
+  return true;
+}
 
 function checkCaps(content, minLength, percent) {
   if (content.length < minLength) return false;
@@ -166,6 +183,13 @@ async function processAI(message) {
   const cached = aiCache.get(cacheKey);
   if (cached && Date.now() - cached.at < AI_CACHE_TTL) return cached.value;
 
+  /* rate guard: raids should not spam ai calls */
+  const guildId = message.guild.id;
+  const running = aiInFlight.get(guildId) || 0;
+  if (running >= AI_INFLIGHT_MAX) return null;
+  if (!aiRateAllowed(guildId)) return null;
+  aiInFlight.set(guildId, running + 1);
+
   const sensitivity = ['low', 'medium', 'high'].includes(config.automodAiSensitivity)
     ? config.automodAiSensitivity
     : 'medium';
@@ -206,6 +230,10 @@ async function processAI(message) {
   } catch (err) {
     console.warn('[moderation] ai automod failed:', err.message);
     return null;
+  } finally {
+    const left = (aiInFlight.get(guildId) || 1) - 1;
+    if (left <= 0) aiInFlight.delete(guildId);
+    else aiInFlight.set(guildId, left);
   }
 
   const match = String(raw || '').match(/\{[\s\S]*\}/);
@@ -229,4 +257,4 @@ async function processAI(message) {
   return value;
 }
 
-module.exports = { process, processAI };
+module.exports = { process, processAI, AI_RATE_MAX, AI_RATE_WINDOW_MS, AI_INFLIGHT_MAX };

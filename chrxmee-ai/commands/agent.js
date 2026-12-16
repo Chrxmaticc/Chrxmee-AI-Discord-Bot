@@ -75,9 +75,11 @@ async function sendText(interaction, text) {
   }
 }
 
-function awaitNext(interaction, userId, time, filterFn) {
+async function awaitNext(interaction, userId, time, filterFn) {
+  let msg;
+  try { msg = await interaction.fetchReply(); } catch { return null; }
   return new Promise(resolve => {
-    const col = interaction.createMessageComponentCollector({
+    const col = msg.createMessageComponentCollector({
       time,
       max: 1,
       filter: i => i.user.id === userId && (!filterFn || filterFn(i)),
@@ -150,7 +152,7 @@ async function handleVerify(interaction, client) {
   if (!interaction.guild) {
     return replyEmbed(interaction, new EmbedBuilder().setColor(0xff0000).setTitle(`${E.error} server only`).setDescription("run this in a server."));
   }
-  await interaction.deferReply({ flags: V2_E }).catch(() => {});
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral }).catch(() => {});
   const guild = interaction.guild;
   const member = await guild.members.fetch(interaction.user.id).catch(() => null);
   if (!member || !state.canVerify(member, guild)) {
@@ -272,7 +274,7 @@ async function handleDisable(interaction, client) {
   if (!interaction.guild) {
     return replyEmbed(interaction, new EmbedBuilder().setColor(0xff0000).setTitle(`${E.error} server only`).setDescription("run this in a server."));
   }
-  await interaction.deferReply({ flags: V2_E }).catch(() => {});
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral }).catch(() => {});
   const guild = interaction.guild;
   const member = await guild.members.fetch(interaction.user.id).catch(() => null);
   if (!member || !state.canVerify(member, guild)) {

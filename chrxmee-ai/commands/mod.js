@@ -185,7 +185,7 @@ module.exports = {
     .addSubcommand(s => s.setName('stats').setDescription('moderation stats')),
 
   async execute(interaction) {
-    await interaction.deferReply({ flags: V2_E }).catch(() => {});
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral }).catch(() => {});
 
     if (!interaction.memberPermissions?.has(PermissionsBitField.Flags.ModerateMembers)) {
       return interaction.editReply({ components: [errBox('moderate members permission required.')], flags: V2_E });

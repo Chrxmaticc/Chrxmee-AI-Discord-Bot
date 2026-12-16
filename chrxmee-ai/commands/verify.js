@@ -163,7 +163,7 @@ module.exports = {
 
     /* enable / disable */
     if (sub === 'enable' || sub === 'disable') {
-      await interaction.deferReply({ flags: V2_E });
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
       if (sub === 'enable') {
         const missing = await config.missingSetup(guildId);
         if (missing.length) {
@@ -176,7 +176,7 @@ module.exports = {
 
     /* presets */
     if (sub === 'presets') {
-      await interaction.deferReply({ flags: V2_E });
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
       const p = await pickMenu(interaction, userId, 'ver_preset_pick', `${E.wheel} pick a preset`,
         presets.map(x => new StringSelectMenuOptionBuilder().setLabel(x.label).setValue(x.id).setDescription(x.desc)));
       if (!p) return interaction.editReply({ components: [okBox('cancelled.')], flags: V2_E });
@@ -188,7 +188,7 @@ module.exports = {
 
     /* stats */
     if (sub === 'stats') {
-      await interaction.deferReply({ flags: V2_E });
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
       const s = await store.getStats(guildId);
       const cfg = await config.get(guildId);
       const c = new ContainerBuilder().setAccentColor(0x5b7fd4);
@@ -207,7 +207,7 @@ module.exports = {
 
     /* logs */
     if (sub === 'logs') {
-      await interaction.deferReply({ flags: V2_E });
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
       const rows = await store.getAttempts(guildId, 20);
       const c = new ContainerBuilder().setAccentColor(0x5b7fd4);
       c.addTextDisplayComponents(new TextDisplayBuilder().setContent(`## ${E.file} recent verify attempts`));
@@ -225,7 +225,7 @@ module.exports = {
 
     /* force-verify / force-fail / reset */
     if (sub === 'force-verify' || sub === 'force-fail' || sub === 'reset') {
-      await interaction.deferReply({ flags: V2_E });
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
       const target = interaction.options.getUser('user');
       const member = await interaction.guild.members.fetch(target.id).catch(() => null);
       if (!member) return interaction.editReply({ components: [errBox('member not in server.')], flags: V2_E });
@@ -256,7 +256,7 @@ module.exports = {
 
     /* reset-config */
     if (sub === 'reset-config') {
-      await interaction.deferReply({ flags: V2_E });
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
       const row = new ActionRowBuilder().addComponents(
         new ButtonBuilder().setCustomId('ver_rc_yes').setLabel('yes, wipe').setStyle(ButtonStyle.Danger),
         new ButtonBuilder().setCustomId('ver_rc_no').setLabel('cancel').setStyle(ButtonStyle.Secondary),
@@ -277,7 +277,7 @@ module.exports = {
     }
 
     /* ═══════════ panel (quick) + setup ═══════════ */
-    await interaction.deferReply({ flags: V2_E });
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
     if (sub === 'panel') {
       const row = new ActionRowBuilder().addComponents(

@@ -510,7 +510,7 @@ module.exports = {
 
     /* ═══════════════ builder / edit ═══════════════ */
     if (sub === 'builder' || sub === 'edit') {
-      await interaction.deferReply({ flags: V2_E });
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
       let initialState = defaultState();
       let editingId = null;
@@ -927,7 +927,7 @@ module.exports = {
 
     /* ═══════════════ quick ═══════════════ */
     if (sub === 'quick') {
-      await interaction.deferReply({ flags: V2_E });
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
       const state = defaultState();
       state.title = interaction.options.getString('title');
       state.description = interaction.options.getString('description');
@@ -956,7 +956,7 @@ module.exports = {
 
     /* ═══════════════ template ═══════════════ */
     if (sub === 'template') {
-      await interaction.deferReply({ flags: V2_E });
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
       const type = interaction.options.getString('type');
       const title = interaction.options.getString('title');
       const desc = interaction.options.getString('description');
@@ -1021,7 +1021,7 @@ module.exports = {
 
     /* ═══════════════ advanced ═══════════════ */
     if (sub === 'advanced') {
-      await interaction.deferReply({ flags: V2_E });
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
       const code = interaction.options.getString('code');
       const state = { ...defaultState(), ...parseKeyValue(code) };
       const channel = interaction.options.getChannel('channel') || interaction.channel;
@@ -1040,7 +1040,7 @@ module.exports = {
 
     /* ═══════════════ advanced-paste ═══════════════ */
     if (sub === 'advanced-paste') {
-      await interaction.deferReply({ flags: V2_E });
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
       const template = [
         '# chromed embed code — every field optional',
         'title: welcome!',
@@ -1075,7 +1075,7 @@ module.exports = {
 
     /* ═══════════════ system ═══════════════ */
     if (sub === 'system') {
-      await interaction.deferReply({ flags: V2_E });
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
       const type = interaction.options.getString('type');
       const embedId = generateEmbedId();
 
@@ -1106,7 +1106,7 @@ module.exports = {
 
     /* ═══════════════ save ═══════════════ */
     if (sub === 'save') {
-      await interaction.deferReply({ flags: V2_E });
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
       const name = interaction.options.getString('name');
       const code = interaction.options.getString('code');
       const state = { ...defaultState(), ...parseKeyValue(code) };
@@ -1124,7 +1124,7 @@ module.exports = {
 
     /* ═══════════════ view ═══════════════ */
     if (sub === 'view') {
-      await interaction.deferReply({ flags: V2_E });
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
       const saved = getSaved();
       const list = Object.values(saved).sort((a, b) => b.createdAt - a.createdAt);
 
@@ -1154,7 +1154,7 @@ module.exports = {
 
     /* ═══════════════ send ═══════════════ */
     if (sub === 'send') {
-      await interaction.deferReply({ flags: V2_E });
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
       const saved = getSaved();
       const list = Object.values(saved);
 
@@ -1187,7 +1187,7 @@ module.exports = {
 
     /* ═══════════════ preview ═══════════════ */
     if (sub === 'preview') {
-      await interaction.deferReply({ flags: V2_E });
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
       const saved = getSaved();
       const list = Object.values(saved);
 
@@ -1226,7 +1226,7 @@ module.exports = {
 
     /* ═══════════════ duplicate ═══════════════ */
     if (sub === 'duplicate') {
-      await interaction.deferReply({ flags: V2_E });
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
       const query = interaction.options.getString('query');
       const newName = interaction.options.getString('new_name');
       const found = findSaved(query);
@@ -1250,7 +1250,7 @@ module.exports = {
 
     /* ═══════════════ rename ═══════════════ */
     if (sub === 'rename') {
-      await interaction.deferReply({ flags: V2_E });
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
       const query = interaction.options.getString('query');
       const newName = interaction.options.getString('new_name');
       const found = findSaved(query);
@@ -1270,7 +1270,7 @@ module.exports = {
 
     /* ═══════════════ export ═══════════════ */
     if (sub === 'export') {
-      await interaction.deferReply({ flags: V2_E });
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
       const query = interaction.options.getString('query');
       const found = findSaved(query);
 
@@ -1289,7 +1289,7 @@ module.exports = {
 
     /* ═══════════════ delete ═══════════════ */
     if (sub === 'delete') {
-      await interaction.deferReply({ flags: V2_E });
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
       const query = interaction.options.getString('query');
       const found = findSaved(query);
 
@@ -1306,7 +1306,7 @@ module.exports = {
 
     /* ═══════════════ clear ═══════════════ */
     if (sub === 'clear') {
-      await interaction.deferReply({ flags: V2_E });
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
       const saved = getSaved();
       const count = Object.keys(saved).length;
 
@@ -1341,7 +1341,7 @@ module.exports = {
 
     /* ═══════════════ dm (admin) ═══════════════ */
     if (sub === 'dm') {
-      await interaction.deferReply({ flags: V2_E });
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
       const target = interaction.options.getUser('user');
 
       const state = defaultState();
@@ -1371,7 +1371,7 @@ module.exports = {
 
     /* ═══════════════ dm-role (admin) ═══════════════ */
     if (sub === 'dm-role') {
-      await interaction.deferReply({ flags: V2_E });
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
       const role = interaction.options.getRole('role');
       const members = role.members.filter(m => !m.user.bot);
 
@@ -1436,7 +1436,7 @@ module.exports = {
 
     /* ═══════════════ announce (admin) ═══════════════ */
     if (sub === 'announce') {
-      await interaction.deferReply({ flags: V2_E });
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
       const includeNsfw = interaction.options.getBoolean('include_nsfw') || false;
 
       const channels = interaction.guild.channels.cache.filter(c =>

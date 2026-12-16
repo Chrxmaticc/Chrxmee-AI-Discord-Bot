@@ -1124,13 +1124,15 @@ async function undoAction(guild, a) {
       if (b.name) patch.name = b.name;
       const textLike = [ChannelType.GuildText, ChannelType.GuildAnnouncement, ChannelType.GuildForum].includes(b.type);
       if (textLike) {
-        if (b.topic !== null && b.topic !== undefined) patch.topic = b.topic;
+        /* null clears a topic the agent added when there was none before */
+        patch.topic = b.topic ?? null;
         if (b.nsfw !== null && b.nsfw !== undefined) patch.nsfw = b.nsfw;
         if (b.slowmode !== null && b.slowmode !== undefined) patch.rateLimitPerUser = b.slowmode;
       }
       if (b.userLimit !== null && b.userLimit !== undefined) patch.userLimit = b.userLimit;
       if (b.bitrate !== null && b.bitrate !== undefined) patch.bitrate = b.bitrate;
-      if (b.parentId) patch.parent = b.parentId;
+      /* null clears a category the agent added when there was none before */
+      if (b.parentId !== undefined && b.type !== ChannelType.GuildCategory) patch.parent = b.parentId ?? null;
       if (typeof b.position === "number") patch.position = b.position;
       await ch.edit(patch);
       return { ok: true, summary: `restored #${ch.name}` };

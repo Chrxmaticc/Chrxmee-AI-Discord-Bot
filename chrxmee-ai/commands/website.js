@@ -395,7 +395,7 @@ module.exports = {
   async execute(interaction, client) {
     const sub = interaction.options.getSubcommand();
 
-    await interaction.deferReply({ flags: V2_E });
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
     const errBox = (msg) => new ContainerBuilder()
       .setAccentColor(GREY.red)

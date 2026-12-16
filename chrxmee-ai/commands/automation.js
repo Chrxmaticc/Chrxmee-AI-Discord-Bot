@@ -557,7 +557,7 @@ module.exports = {
     .addSubcommand(s => s.setName('stats').setDescription('stats')),
 
   async execute(interaction) {
-    await interaction.deferReply({ flags: V2_E }).catch(() => {});
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral }).catch(() => {});
     if (!interaction.memberPermissions?.has(PermissionsBitField.Flags.ManageGuild)) {
       return interaction.editReply({ components: [errBox('manage server required.')], flags: V2_E }).catch(() => {});
     }
