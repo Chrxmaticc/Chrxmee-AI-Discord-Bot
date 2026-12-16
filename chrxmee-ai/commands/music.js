@@ -17,6 +17,7 @@ const repeatModes = new Map();   // guildId -> off | track | queue
 const volumes = new Map();       // guildId -> 1-100
 const markers = new Map();       // guildId -> { start, end, loop }
 const endWatchers = new Map();   // guildId -> interval
+const trackWatches = new Map();  // guildId -> playback watchdog
 const textChannels = new Map();  // guildId -> last text channel used
 const hookedPlayers = new WeakSet();
 const failureNoted = new Map();  // guildId -> { encoded, at }
@@ -129,6 +130,9 @@ const ADVANCE_GUARD_MS = 2500;
 const FAILURE_ADVANCE_DELAY_MS = 3000;
 const FAILURE_NOTE_TTL_MS = 15000;
 const JOIN_CHECK_MS = 1600;
+const TRACK_WATCH_MS = 2500;
+const TRACK_STALL_MS = 15000;
+const TRACK_END_GRACE_MS = 10000;
 
 // soundy ends its errors with soundy={"code":...}; each code becomes plain words.
 const SOUNDY_ERRORS = {
@@ -1025,6 +1029,7 @@ async function stopAndLeave(client, guildId, refreshPanel = true) {
   failureNoted.delete(guildId);
   pendingFallbacks.delete(guildId);
   clearEndWatcher(guildId);
+  clearTrackWatch(guildId);
   await client.shoukaku.leaveVoiceChannel(guildId).catch(() => {});
   if (refreshPanel) refreshStoredPanel(client, guildId).catch(() => {});
   const timer = setTimeout(() => leaving.delete(key), 5000);
@@ -1337,6 +1342,123 @@ function clearEndWatcher(guildId) {
   }
 }
 
+// ── PLAYBACK WATCHDOG ──
+// Lavalink normally sends TrackEndEvent when a song ends. Some nodes and
+// streams stop sending audio without sending that event, so the queue waits
+// forever. The watchdog moves on when the song is clearly past its end or its
+// position stops moving.
+function clearTrackWatch(guildId) {
+  const watch = trackWatches.get(guildId);
+  if (!watch) return;
+  if (watch.timer) clearInterval(watch.timer);
+  trackWatches.delete(guildId);
+}
+
+function filterSpeed(player) {
+  const raw = Number(player?.filters?.timescale?.speed);
+  if (!Number.isFinite(raw) || raw <= 0.25 || raw >= 4) return 1;
+  return raw;
+}
+
+function startTrackWatch(player, guildId, info, encoded) {
+  clearTrackWatch(guildId);
+  const current = queues.get(guildId)?.[0];
+  const trackEncoded = String(encoded || current?.encoded || player?.track || "");
+  if (!trackEncoded) return;
+  const meta = info || current?.info || {};
+  const length = Number(meta.length || 0);
+  const now = Date.now();
+  const watch = {
+    player,
+    encoded: trackEncoded,
+    length: Number.isFinite(length) && length > 0 ? length : 0,
+    isStream: Boolean(meta.isStream),
+    startedAt: now,
+    lastPos: Number(player?.position || 0),
+    lastMoveAt: now,
+    downAt: 0,
+  };
+  watch.timer = setInterval(() => checkTrackWatch(player, guildId, watch), TRACK_WATCH_MS);
+  if (typeof watch.timer.unref === "function") watch.timer.unref();
+  trackWatches.set(guildId, watch);
+}
+
+function ensureTrackWatch(player, guildId, info, encoded) {
+  const existing = trackWatches.get(guildId);
+  const key = String(encoded || "");
+  if (existing && existing.encoded === key) {
+    if (!existing.length && info) {
+      const length = Number(info.length || 0);
+      existing.length = Number.isFinite(length) && length > 0 ? length : 0;
+      existing.isStream = Boolean(info.isStream);
+    }
+    return;
+  }
+  startTrackWatch(player, guildId, info, encoded);
+}
+
+// After a seek, line the timer up with the new position (in track time).
+function noteTrackSeek(guildId, positionMs) {
+  const watch = trackWatches.get(guildId);
+  if (!watch) return;
+  const pos = Math.max(0, Number(positionMs) || 0);
+  watch.startedAt = Date.now() - pos / filterSpeed(watch.player);
+  watch.lastPos = null;
+  watch.lastMoveAt = Date.now();
+}
+
+function watchdogAdvance(player, guildId, watch, natural) {
+  clearTrackWatch(guildId);
+  advanceQueue(player, guildId, watch.encoded, { natural, failed: !natural, stopWhenEmpty: true })
+    .catch((err) => console.error("[music] watchdog advance failed:", err?.message || err));
+}
+
+function checkTrackWatch(player, guildId, watch) {
+  if (trackWatches.get(guildId) !== watch) return;
+  const current = queues.get(guildId)?.[0];
+  if (!current || !player) return clearTrackWatch(guildId);
+  const active = String(player.track || "");
+  if (active && active !== watch.encoded) return clearTrackWatch(guildId);
+  if (current.encoded && String(current.encoded) !== watch.encoded) return clearTrackWatch(guildId);
+
+  const now = Date.now();
+  const nodeDown = player.node && typeof player.node.state === "number" && player.node.state !== 1;
+  if (player.paused || nodeDown) {
+    if (!watch.downAt) watch.downAt = now;
+    watch.lastPos = null;
+    return;
+  }
+  if (watch.downAt) {
+    watch.startedAt += now - watch.downAt;
+    watch.lastMoveAt = now;
+    watch.downAt = 0;
+  }
+
+  const pos = Number(player.position || 0);
+  if (watch.lastPos === null || Math.abs(pos - watch.lastPos) > 250) {
+    watch.lastPos = pos;
+    watch.lastMoveAt = now;
+  }
+
+  const speed = filterSpeed(player);
+  const expectedMs = watch.length > 0 && !watch.isStream ? watch.length / speed : 0;
+  // Time is up and no TrackEndEvent came: the song is over, even if the
+  // node still reports it as playing.
+  if (expectedMs && now - watch.startedAt >= expectedMs + TRACK_END_GRACE_MS) {
+    console.warn(`[music] track in guild ${guildId} passed its end without a TrackEndEvent; moving on`);
+    watchdogAdvance(player, guildId, watch, true);
+    return;
+  }
+  if (now - watch.lastMoveAt < TRACK_STALL_MS) return;
+  const nearEnd = Boolean(expectedMs && pos >= Math.min(watch.length, expectedMs) - 5000);
+  console.warn(`[music] track in guild ${guildId} stopped moving at ${formatTime(pos)}; ${nearEnd ? "treating it as finished" : "skipping it"}`);
+  if (!nearEnd) {
+    const info = current.info;
+    send(textChannels.get(guildId), `${E.warn} ${info ? trackLabel(info) : "the track"} got stuck. skipping to the next track.`);
+  }
+  watchdogAdvance(player, guildId, watch, nearEnd);
+}
+
 function startEndWatcher(player, guildId) {
   clearEndWatcher(guildId);
   const gm = markers.get(guildId);
@@ -1377,6 +1499,7 @@ async function advanceQueue(player, guildId, encoded, opts = {}) {
     advanceLog.set(guildId, { encoded, at: Date.now() });
   }
   clearEndWatcher(guildId);
+  clearTrackWatch(guildId);
   const mode = repeatMode(guildId);
   const current = queue[0];
 
@@ -1433,6 +1556,7 @@ function hookPlayer(player, guildId) {
     if (eventEncoded && current.encoded && eventEncoded !== current.encoded) return;
     const info = data?.track?.info || current.info;
     failureNoted.delete(guildId);
+    ensureTrackWatch(player, guildId, info, eventEncoded || current.encoded);
     const title = info?.title || "unknown";
     const uri = info?.uri || current.info?.uri || "";
     send(textChannels.get(guildId), `${E.voice} now playing: ${uri ? `**[${title}](${uri})**` : `**${title}**`}`);
@@ -1480,7 +1604,7 @@ function hookPlayer(player, guildId) {
     } else {
       failureNoted.delete(guildId);
     }
-    advanceQueue(player, guildId, encoded, { natural: reason === "finished", failed: reason === "loadfailed" });
+    advanceQueue(player, guildId, encoded, { natural: reason === "finished", failed: reason === "loadfailed", stopWhenEmpty: true });
   });
 
   player.on("exception", (data) => {
@@ -1568,11 +1692,18 @@ async function playNext(player, guildId) {
   const channel = textChannels.get(guildId);
 
   hookPlayer(player, guildId);
+  clearTrackWatch(guildId);
 
   try {
     await player.playTrack({ track: { encoded: track.encoded } });
+    ensureTrackWatch(player, guildId, track.info, track.encoded);
 
-    if (gm && gm.start !== null) await player.seekTo(gm.start).catch(() => {});
+    if (gm && gm.start !== null) {
+      try {
+        await player.seekTo(gm.start);
+        noteTrackSeek(guildId, gm.start);
+      } catch {}
+    }
     if (gm && gm.end !== null) startEndWatcher(player, guildId);
   } catch (err) {
     console.error("[music] play failed:", err?.message || err);
@@ -1858,7 +1989,10 @@ async function run(interaction) {
     if (ms === null) return interaction.editReply(`${E.error} invalid time format (use 1:30).`);
     gm.start = ms;
     markers.set(guildId, gm);
-    if (player && player.track) await player.seekTo(ms).catch(() => {});
+    if (player && player.track) {
+      await player.seekTo(ms).catch(() => {});
+      noteTrackSeek(guildId, ms);
+    }
     return interaction.editReply(`${E.timer} start marker set to **${formatTime(ms)}**.`);
   }
 
@@ -1980,6 +2114,7 @@ async function run(interaction) {
     }
     try {
       await player.seekTo(ms);
+      noteTrackSeek(guildId, ms);
     } catch (err) {
       return interaction.editReply({ embeds: [errorNotice(`${E.error} could not seek: ${playerError(err)}`)] });
     }
