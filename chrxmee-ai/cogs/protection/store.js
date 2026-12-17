@@ -1,0 +1,207 @@
+let pool = null;
+const settingsCache = new Map();
+const SETTINGS_TTL_MS = 30_000;
+const MAX_SETTINGS_CACHE = 500;
+
+function setPool(value) {
+  pool = value;
+}
+
+function requirePool() {
+  if (!pool) throw new Error("protection store: PostgreSQL pool is not attached");
+}
+
+async function ensureTables() {
+  requirePool();
+  await pool.query(`
+    ALTER TABLE guild_settings
+      ADD COLUMN IF NOT EXISTS staff_role_id BIGINT,
+      ADD COLUMN IF NOT EXISTS points_per_msg INTEGER NOT NULL DEFAULT 1,
+      ADD COLUMN IF NOT EXISTS points_per_mod INTEGER NOT NULL DEFAULT 5,
+      ADD COLUMN IF NOT EXISTS staff_cooldown_sec INTEGER NOT NULL DEFAULT 60,
+      ADD COLUMN IF NOT EXISTS log_channel_id BIGINT,
+      ADD COLUMN IF NOT EXISTS ping_protection_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+      ADD COLUMN IF NOT EXISTS ping_protected_users JSONB NOT NULL DEFAULT '[]'::jsonb,
+      ADD COLUMN IF NOT EXISTS ping_protected_roles JSONB NOT NULL DEFAULT '[]'::jsonb,
+      ADD COLUMN IF NOT EXISTS ping_ignored_users JSONB NOT NULL DEFAULT '[]'::jsonb,
+      ADD COLUMN IF NOT EXISTS ping_ignored_roles JSONB NOT NULL DEFAULT '[]'::jsonb,
+      ADD COLUMN IF NOT EXISTS ping_ignored_channels JSONB NOT NULL DEFAULT '[]'::jsonb,
+      ADD COLUMN IF NOT EXISTS ping_max_mentions INTEGER NOT NULL DEFAULT 5
+  `);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS staff_points (
+      guild_id BIGINT NOT NULL,
+      user_id BIGINT NOT NULL,
+      points BIGINT NOT NULL DEFAULT 0 CHECK (points >= 0),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      PRIMARY KEY (guild_id, user_id)
+    );
+    CREATE TABLE IF NOT EXISTS staff_profiles (
+      guild_id BIGINT NOT NULL,
+      user_id BIGINT NOT NULL,
+      activity_status TEXT NOT NULL DEFAULT 'ACTIVE',
+      on_duty BOOLEAN NOT NULL DEFAULT FALSE,
+      last_clock_in TIMESTAMPTZ,
+      custom_intro TEXT,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      PRIMARY KEY (guild_id, user_id)
+    );
+    CREATE TABLE IF NOT EXISTS staff_shifts (
+      id BIGSERIAL PRIMARY KEY,
+      guild_id BIGINT NOT NULL,
+      user_id BIGINT NOT NULL,
+      clock_in TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      clock_out TIMESTAMPTZ,
+      duration_seconds BIGINT
+    );
+    CREATE INDEX IF NOT EXISTS staff_shifts_user_idx
+      ON staff_shifts (guild_id, user_id, clock_in DESC);
+    CREATE TABLE IF NOT EXISTS staff_infractions (
+      id BIGSERIAL PRIMARY KEY,
+      guild_id BIGINT NOT NULL,
+      user_id BIGINT NOT NULL,
+      issuer_id BIGINT NOT NULL,
+      infraction_type TEXT NOT NULL,
+      reason TEXT NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE TABLE IF NOT EXISTS staff_promotions (
+      id BIGSERIAL PRIMARY KEY,
+      guild_id BIGINT NOT NULL,
+      user_id BIGINT NOT NULL,
+      issuer_id BIGINT NOT NULL,
+      role_id BIGINT NOT NULL,
+      reason TEXT NOT NULL DEFAULT '',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE TABLE IF NOT EXISTS staff_reviews (
+      id BIGSERIAL PRIMARY KEY,
+      guild_id BIGINT NOT NULL,
+      staff_user_id BIGINT NOT NULL,
+      reviewer_id BIGINT NOT NULL,
+      stars SMALLINT NOT NULL CHECK (stars BETWEEN 1 AND 5),
+      comment TEXT NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE TABLE IF NOT EXISTS audit_logs (
+      id BIGSERIAL PRIMARY KEY,
+      guild_id BIGINT NOT NULL,
+      event_type TEXT NOT NULL,
+      actor_id BIGINT,
+      target_id BIGINT,
+      channel_id BIGINT,
+      details TEXT NOT NULL DEFAULT '',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS audit_logs_guild_created_idx
+      ON audit_logs (guild_id, created_at DESC, id DESC);
+    CREATE TABLE IF NOT EXISTS ping_history (
+      id BIGSERIAL PRIMARY KEY,
+      guild_id BIGINT NOT NULL,
+      actor_id BIGINT NOT NULL,
+      target_id BIGINT NOT NULL,
+      message_id BIGINT,
+      channel_id BIGINT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE TABLE IF NOT EXISTS ping_protection_toggles (
+      guild_id BIGINT NOT NULL,
+      user_id BIGINT NOT NULL,
+      disabled_until TIMESTAMPTZ,
+      PRIMARY KEY (guild_id, user_id)
+    );
+    CREATE INDEX IF NOT EXISTS ping_history_guild_created_idx
+      ON ping_history (guild_id, created_at DESC);
+  `);
+}
+
+async function getGuildSettings(guildId) {
+  requirePool();
+  const cached = settingsCache.get(guildId);
+  if (cached && cached.expiresAt > Date.now()) return cached.value;
+  const result = await pool.query(
+    "SELECT * FROM guild_settings WHERE guild_id = $1",
+    [guildId]
+  );
+  const value = result.rows[0] || null;
+  if (settingsCache.size >= MAX_SETTINGS_CACHE && !settingsCache.has(guildId)) {
+    settingsCache.delete(settingsCache.keys().next().value);
+  }
+  settingsCache.set(guildId, { value, expiresAt: Date.now() + SETTINGS_TTL_MS });
+  return value;
+}
+
+function invalidateGuildSettings(guildId) {
+  settingsCache.delete(guildId);
+}
+
+async function addStaffPoints(guildId, userId, points) {
+  requirePool();
+  if (!Number.isSafeInteger(points) || points <= 0) return;
+  await pool.query(
+    `INSERT INTO staff_points (guild_id, user_id, points)
+     VALUES ($1, $2, $3)
+     ON CONFLICT (guild_id, user_id)
+     DO UPDATE SET points = staff_points.points + EXCLUDED.points, updated_at = NOW()`,
+    [guildId, userId, points]
+  );
+}
+
+async function isProtectionPaused(guildId, userId) {
+  requirePool();
+  const result = await pool.query(
+    "SELECT 1 FROM ping_protection_toggles WHERE guild_id = $1 AND user_id = $2 AND disabled_until > NOW()",
+    [guildId, userId]
+  );
+  return result.rowCount > 0;
+}
+
+async function logProtection(client, guild, eventType, details = {}) {
+  requirePool();
+  const text = String(details.details || "").slice(0, 1000);
+  await pool.query(
+    `INSERT INTO audit_logs (guild_id, event_type, actor_id, target_id, channel_id, details)
+     VALUES ($1, $2, $3, $4, $5, $6)`,
+    [guild.id, eventType, details.actorId || null, details.targetId || null,
+      details.channelId || null, text]
+  );
+  await pool.query(
+    `DELETE FROM audit_logs
+     WHERE guild_id = $1
+       AND id NOT IN (
+         SELECT id FROM audit_logs
+         WHERE guild_id = $1
+         ORDER BY created_at DESC, id DESC
+         LIMIT 200
+       )`,
+    [guild.id]
+  );
+
+  const settings = await getGuildSettings(guild.id);
+  if (!settings?.log_channel_id) return;
+  const channel = guild.channels.cache.get(String(settings.log_channel_id));
+  if (!channel?.isTextBased()) return;
+  const { EmbedBuilder } = require("discord.js");
+  await channel.send({
+    embeds: [new EmbedBuilder()
+      .setColor(0x7c7ce0)
+      .setTitle(`Protection log · ${eventType}`)
+      .setDescription(text || "No additional details.")
+      .addFields(
+        ...(details.actorId ? [{ name: "Actor", value: `<@${details.actorId}>`, inline: true }] : []),
+        ...(details.targetId ? [{ name: "Target", value: `<@${details.targetId}>`, inline: true }] : [])
+      )
+      .setTimestamp()],
+    allowedMentions: { parse: [] },
+  }).catch((error) => console.error("[protection] failed to send log:", error.message));
+}
+
+module.exports = {
+  setPool,
+  ensureTables,
+  getGuildSettings,
+  invalidateGuildSettings,
+  addStaffPoints,
+  isProtectionPaused,
+  logProtection,
+};

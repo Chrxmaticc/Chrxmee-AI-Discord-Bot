@@ -53,6 +53,7 @@ if (allCommandPaths.length === 0) {
 }
 
 const commands = [];
+const commandNames = new Set();
 
 for (const filePath of allCommandPaths) {
   try {
@@ -60,6 +61,11 @@ for (const filePath of allCommandPaths) {
     const fileName = path.basename(filePath);
 
     if ('data' in command && 'execute' in command) {
+      if (commandNames.has(command.data.name)) {
+        console.warn(`  Skipped duplicate command: ${command.data.name} (${fileName})`);
+        continue;
+      }
+      commandNames.add(command.data.name);
       commands.push(command.data.toJSON());
       console.log(`  Loaded command: ${command.data.name} (${fileName})`);
     } else {
