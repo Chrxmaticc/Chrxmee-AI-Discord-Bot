@@ -1,13 +1,17 @@
 const crypto = require("crypto");
+const { rateLimit } = require("express-rate-limit");
 
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 const STATE_TTL_MS = 10 * 60 * 1000;
 const MAX_ENTRIES = 500;
-const DASHBOARD_REQUEST_LIMIT = 30;
-const DASHBOARD_REQUEST_WINDOW_MS = 60_000;
 const sessions = new Map();
 const oauthStates = new Map();
-const dashboardRequests = new Map();
+const dashboardRequestLimiter = rateLimit({
+  windowMs: 60_000,
+  limit: 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+});
 
 function escapeHtml(value) {
   return String(value ?? "").replace(/[&<>"']/g, (char) => ({
@@ -29,21 +33,6 @@ function cookieValue(req, name) {
 function saveEntry(map, key, value) {
   if (map.size >= MAX_ENTRIES && !map.has(key)) map.delete(map.keys().next().value);
   map.set(key, value);
-}
-
-function allowDashboardRequest(userId) {
-  const now = Date.now();
-  const current = dashboardRequests.get(userId);
-  if (current && current.expiresAt > now) {
-    if (current.count >= DASHBOARD_REQUEST_LIMIT) return false;
-    current.count += 1;
-    return true;
-  }
-  saveEntry(dashboardRequests, userId, {
-    count: 1,
-    expiresAt: now + DASHBOARD_REQUEST_WINDOW_MS,
-  });
-  return true;
 }
 
 function sessionFrom(req, res) {
@@ -151,13 +140,12 @@ function mountDashboard(app, client, pool) {
     return res.send(page("Your servers", `<h1 class="mb-2 text-3xl font-bold">Your servers</h1><p class="mb-6 text-slate-400">Signed in as ${escapeHtml(session.username)}. Servers require Manage Server permission.</p><section class="grid gap-4 sm:grid-cols-2">${cards || '<p class="text-slate-400">No manageable servers found.</p>'}</section>`));
   });
 
-  app.get("/dashboard/:guildId/:section", async (req, res) => {
+  app.get("/dashboard/:guildId/:section", dashboardRequestLimiter, async (req, res) => {
     const session = sessionFrom(req, res);
     if (!session) return res.redirect("/auth/login");
     const { guildId, section } = req.params;
     const guild = session.guilds.find((item) => item.id === guildId);
     if (!guild || !client.guilds.cache.has(guildId)) return res.status(403).send("This server is not available to your account or the bot.");
-    if (!allowDashboardRequest(session.userId)) return res.status(429).send("Dashboard request limit reached. Try again shortly.");
     const links = ["staff", "protection", "logs", "casino"]
       .map((item) => `<a class="rounded bg-slate-800 px-3 py-2 ${section === item ? "text-indigo-300" : ""}" href="/dashboard/${encodeURIComponent(guildId)}/${item}">${item}</a>`).join("");
     let rows = "";
