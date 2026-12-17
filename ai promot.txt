@@ -1,0 +1,34 @@
+Inspect `chrxmee-ai/` (`package.json`, `index.js`, `antinukeEvents.js`, `deploy-commands.js`, `cogs/protection/store.js`, `cogs/gambling/casino.js`, `utils/dashboard.js`, `commands/`, and `events/`) alongside the reference modules in `ScootKit/CustomDCBot` (`modules/staff-management-system`, `modules/ping-protection`, and `modules/connect-four`).
+
+### Strict Constraints (Do Not Violate)
+1. **PostgreSQL Only (No SQLite):** Reuse the bot's existing PostgreSQL pool (`client.pool` / `DATABASE_URL`, max 3 connections) and existing `guild_settings`, `gamble_wallet`, and `economy_transactions` tables. Never add SQLite.
+2. **512MB RAM Budget:** Keep `discord.js` `makeCache` limits (cap `MessageManager` to 10 messages per channel, disable unused caches), keep in-memory `Map` caches bounded (max 500 entries with TTL/cleanup), auto-prune `audit_logs` to the latest 200 rows per guild, and never install `canvas`, `puppeteer`, or React/Next.js.
+3. **Discord 100 Slash Command Cap:** Total global commands registered by `deploy-commands.js` MUST stay **at or below 100**. Group related actions as **subcommands** inside existing commands (`/staff`, `/staffpoints`, `/pingprotection`, `/casino`) instead of creating separate top-level slash commands.
+4. **Preserve Existing Features:** Keep Groq AI (`/ask`), Lavalink music, existing economy/XP/tickets/moderation, existing prefix commands, and `antinukeEvents.js` working without breaking changes.
+
+### Remaining Features & Prefix Commands to Complete
+1. **Complete `staff-management-system` (Postgres + Subcommands):**
+   - Ensure `cogs/protection/store.js` creates/migrates `staff_points`, `staff_profiles`, `staff_shifts`, `staff_infractions`, `staff_promotions`, `staff_reviews`, `activity_checks`, `activity_check_responses`, and `loa_requests` in PostgreSQL.
+   - Keep all staff actions (`duty` clock-in/out, `profile`, `status`, `infraction`, `promote`, `review`, `activity_check`, `loa`) organized as subcommands under `/staff` (plus `/staffpoints` for `leaderboard`, `give`, `reset`, and user context menu actions) so total global slash commands stay <= 100.
+   - Add `guildMemberRemove` cleanup to automatically end active shifts / mark departing staff inactive, plus button/modal handlers in `interactionCreate.js` for Activity Check responses and LOA approve/deny buttons.
+   - Award staff points automatically for staff role messages (bounded cooldown `Map` max 500 entries) and moderation actions (`guildAuditLogEntryCreate`).
+2. **Complete `ping-protection` (Postgres + Panels):**
+   - Ensure `ping_history`, `ping_protection_toggles`, and `guild_settings` ping columns are migrated in PostgreSQL.
+   - Include `/pingprotection` (configure protected users/roles, ignored users/roles/channels, thresholds, interactive setup panel, and ping/moderation history subcommands) and `/ping-toggle` (15-minute pause for protected staff).
+   - Wire `autoModerationActionExecute` and member join/leave checks if missing, keeping all caches bounded to 500 entries.
+3. **Memory-Safe `connect-four`:**
+   - Ensure `/connect-four` uses emoji grids and Discord buttons (no `canvas`), runs in memory, and expires/cleans up after 60 seconds of inactivity.
+4. **Add Matching Prefix Commands (Zero Slash Quota Cost):**
+   - Inspect how the bot currently handles prefix commands in `index.js` / `events/messageCreate.js` (including per-guild custom prefixes if configured) and add prefix command equivalents for all new features:
+     - **Staff & Points:** `staff` (duty, profile, status, loa), `staffpoints` / `sp` (leaderboard, give, reset)
+     - **Ping Protection:** `pingtoggle` / `pt` (15-min pause), `pingprotection` / `pp` (status/panel)
+     - **Games & Casino:** `connectfour` / `c4 @user`, `coinflip` / `cf <heads|tails> <bet>`, `slots <bet>`, `blackjack` / `bj <bet>`
+   - Share the exact same PostgreSQL helper functions (`protectionStore` and `cogs/gambling/casino.js`) between slash and prefix handlers so there is no duplicated database logic.
+5. **Full Audit & Protection Logging (Postgres):**
+   - Log bans, unbans, kicks, timeouts, channel/role deletions (`guildAuditLogEntryCreate`), `messageDelete` text snippets, and call `protectionStore.logProtection()` on all `antinukeEvents.js` and `ping-protection` triggers.
+6. **Single-Process Express Dashboard (`utils/dashboard.js`):**
+   - Serve server-rendered HTML + Tailwind CSS CDN with Discord OAuth2 login (`CLIENT_ID`, `CLIENT_SECRET`) filtering guilds where the user has `Manage Server`.
+   - Include tabs for **Staff Management, LOAs, Activity Checks & Points**, **Ping Protection & Anti-Nuke**, **Audit & Protection Logs**, and **Casino Settings**.
+
+### Verification
+- Run `node --check` on all modified `.js` files and print the exact count of command payloads collected by `deploy-commands.js` to confirm it is **<= 100** (do not run live DB/Discord network tests in the sandbox).
