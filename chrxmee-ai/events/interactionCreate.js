@@ -44,6 +44,102 @@ module.exports = {
       return engine.handleDmCodeModal(interaction).catch(() => {});
     }
 
+    if (interaction.isButton() && interaction.customId.startsWith("staff-activity:respond:")) {
+      const checkId = interaction.customId.split(":")[2];
+      const pool = client.pool;
+      const checks = await pool.query(
+        `SELECT id, target_roles FROM activity_checks
+         WHERE guild_id = $1 AND id = $2 AND status = 'ACTIVE' AND end_time > NOW()
+           AND message_id = $3`,
+        [interaction.guildId, checkId, interaction.message.id]
+      );
+      const check = checks.rows[0];
+      if (!check) return interaction.reply({ content: "This activity check has ended.", ephemeral: true });
+      const targetRoles = Array.isArray(check.target_roles) ? check.target_roles : [];
+      if (targetRoles.length && !targetRoles.some((roleId) => interaction.member.roles.cache.has(String(roleId)))) {
+        return interaction.reply({ content: "You are not in a role required for this activity check.", ephemeral: true });
+      }
+      const response = await pool.query(
+        `INSERT INTO activity_check_responses (activity_check_id, guild_id, user_id)
+         VALUES ($1, $2, $3) ON CONFLICT (activity_check_id, user_id) DO NOTHING
+         RETURNING id`,
+        [check.id, interaction.guildId, interaction.user.id]
+      );
+      return interaction.reply({
+        content: response.rowCount ? "Your activity response was recorded." : "You have already responded to this check.",
+        ephemeral: true,
+      });
+    }
+
+    if (interaction.isButton() && interaction.customId.startsWith("staff-loa:")) {
+      const [, action, requestId] = interaction.customId.split(":");
+      if (!interaction.guildId || !interaction.memberPermissions?.has("ManageGuild") &&
+          !interaction.memberPermissions?.has("Administrator")) {
+        return interaction.reply({ content: "Manage Server permission is required to review leave requests.", ephemeral: true });
+      }
+      if (action === "deny") {
+        const modal = new (require("discord.js").ModalBuilder)()
+          .setCustomId(`staff-loa-deny:${requestId}`)
+          .setTitle("Deny leave request")
+          .addComponents(new (require("discord.js").ActionRowBuilder)().addComponents(
+            new (require("discord.js").TextInputBuilder)()
+              .setCustomId("reason")
+              .setLabel("Reason for denial")
+              .setStyle(require("discord.js").TextInputStyle.Paragraph)
+              .setRequired(true)
+              .setMaxLength(1000)
+          ));
+        return interaction.showModal(modal);
+      }
+      if (action === "approve") {
+        const result = await client.pool.query(
+          `UPDATE loa_requests SET status = 'APPROVED', approver_id = $3, updated_at = NOW()
+           WHERE guild_id = $1 AND id = $2 AND status = 'PENDING'
+           RETURNING user_id, type`,
+          [interaction.guildId, requestId, interaction.user.id]
+        );
+        if (!result.rowCount) return interaction.reply({ content: "That leave request was already reviewed or could not be found.", ephemeral: true });
+        await client.pool.query(
+          `INSERT INTO staff_profiles (guild_id, user_id, activity_status)
+           VALUES ($1, $2, 'LOA')
+           ON CONFLICT (guild_id, user_id) DO UPDATE SET activity_status = 'LOA', updated_at = NOW()`,
+          [interaction.guildId, result.rows[0].user_id]
+        );
+        const embed = interaction.message.embeds[0]
+          ? require("discord.js").EmbedBuilder.from(interaction.message.embeds[0]).setColor(0x22c55e)
+            .addFields({ name: "Decision", value: `Approved by ${interaction.user}` })
+          : undefined;
+        return interaction.update({ embeds: embed ? [embed] : [], components: [] });
+      }
+    }
+
+    if (interaction.isModalSubmit() && interaction.customId.startsWith("staff-loa-deny:")) {
+      if (!interaction.guildId || !interaction.memberPermissions?.has("ManageGuild") &&
+          !interaction.memberPermissions?.has("Administrator")) {
+        return interaction.reply({ content: "Manage Server permission is required to review leave requests.", ephemeral: true });
+      }
+      const requestId = interaction.customId.split(":")[1];
+      const reason = interaction.fields.getTextInputValue("reason").trim().slice(0, 1000);
+      const result = await client.pool.query(
+        `UPDATE loa_requests SET status = 'DENIED', approver_id = $3,
+           rejection_reason = $4, updated_at = NOW()
+         WHERE guild_id = $1 AND id = $2 AND status = 'PENDING'
+         RETURNING user_id`,
+        [interaction.guildId, requestId, interaction.user.id, reason]
+      );
+      if (!result.rowCount) return interaction.reply({ content: "That leave request was already reviewed or could not be found.", ephemeral: true });
+      const embed = interaction.message.embeds[0]
+        ? require("discord.js").EmbedBuilder.from(interaction.message.embeds[0]).setColor(0xef4444)
+          .addFields({ name: "Decision", value: `Denied by ${interaction.user}: ${reason}`.slice(0, 1024) })
+        : undefined;
+      return interaction.update({ embeds: embed ? [embed] : [], components: [] });
+    }
+
+    if (interaction.isModalSubmit() && interaction.customId.startsWith("staff-context-infraction:")) {
+      const targetId = interaction.customId.split(":")[1];
+      return require("../commands/context-actions").submitInfraction(interaction, targetId);
+    }
+
     /* ping-protection history panels */
     const protectionStore = require('../cogs/protection/store');
     const protectionPanels = require('../cogs/protection/panels');

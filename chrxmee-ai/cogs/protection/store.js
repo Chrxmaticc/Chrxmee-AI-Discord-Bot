@@ -45,11 +45,18 @@ async function ensureTables() {
       user_id BIGINT NOT NULL,
       activity_status TEXT NOT NULL DEFAULT 'ACTIVE',
       on_duty BOOLEAN NOT NULL DEFAULT FALSE,
+      on_break BOOLEAN NOT NULL DEFAULT FALSE,
+      break_started_at TIMESTAMPTZ,
       last_clock_in TIMESTAMPTZ,
       custom_intro TEXT,
+      custom_nickname TEXT,
       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
       PRIMARY KEY (guild_id, user_id)
     );
+    ALTER TABLE staff_profiles
+      ADD COLUMN IF NOT EXISTS on_break BOOLEAN NOT NULL DEFAULT FALSE,
+      ADD COLUMN IF NOT EXISTS break_started_at TIMESTAMPTZ,
+      ADD COLUMN IF NOT EXISTS custom_nickname TEXT;
     CREATE TABLE IF NOT EXISTS staff_shifts (
       id BIGSERIAL PRIMARY KEY,
       guild_id BIGINT NOT NULL,
@@ -60,6 +67,8 @@ async function ensureTables() {
     );
     CREATE INDEX IF NOT EXISTS staff_shifts_user_idx
       ON staff_shifts (guild_id, user_id, clock_in DESC);
+    CREATE UNIQUE INDEX IF NOT EXISTS staff_shifts_one_open_idx
+      ON staff_shifts (guild_id, user_id) WHERE clock_out IS NULL;
     CREATE TABLE IF NOT EXISTS staff_infractions (
       id BIGSERIAL PRIMARY KEY,
       guild_id BIGINT NOT NULL,
@@ -87,6 +96,62 @@ async function ensureTables() {
       comment TEXT NOT NULL,
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+    CREATE TABLE IF NOT EXISTS activity_checks (
+      id BIGSERIAL PRIMARY KEY,
+      guild_id BIGINT NOT NULL,
+      message_id BIGINT,
+      channel_id BIGINT NOT NULL,
+      end_time TIMESTAMPTZ NOT NULL,
+      target_roles JSONB NOT NULL DEFAULT '[]'::jsonb,
+      status TEXT NOT NULL DEFAULT 'ACTIVE',
+      initiator_id BIGINT,
+      is_automated BOOLEAN NOT NULL DEFAULT FALSE,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS activity_checks_guild_status_idx
+      ON activity_checks (guild_id, status, end_time DESC);
+    CREATE UNIQUE INDEX IF NOT EXISTS activity_checks_one_active_guild_idx
+      ON activity_checks (guild_id) WHERE status = 'ACTIVE';
+    CREATE TABLE IF NOT EXISTS activity_check_responses (
+      id BIGSERIAL PRIMARY KEY,
+      activity_check_id BIGINT NOT NULL REFERENCES activity_checks(id) ON DELETE CASCADE,
+      guild_id BIGINT NOT NULL,
+      user_id BIGINT NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      UNIQUE (activity_check_id, user_id)
+    );
+    CREATE INDEX IF NOT EXISTS activity_check_responses_guild_user_idx
+      ON activity_check_responses (guild_id, user_id, created_at DESC);
+    CREATE TABLE IF NOT EXISTS loa_requests (
+      id BIGSERIAL PRIMARY KEY,
+      guild_id BIGINT NOT NULL,
+      user_id BIGINT NOT NULL,
+      type TEXT NOT NULL DEFAULT 'LOA' CHECK (type IN ('LOA', 'RA')),
+      reason TEXT NOT NULL,
+      start_date TIMESTAMPTZ NOT NULL,
+      end_date TIMESTAMPTZ NOT NULL,
+      status TEXT NOT NULL DEFAULT 'PENDING'
+        CHECK (status IN ('PENDING', 'APPROVED', 'DENIED', 'ENDED')),
+      approver_id BIGINT,
+      rejection_reason TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      CHECK (end_date > start_date)
+    );
+    CREATE INDEX IF NOT EXISTS loa_requests_guild_status_idx
+      ON loa_requests (guild_id, status, end_date DESC);
+    CREATE INDEX IF NOT EXISTS loa_requests_user_status_idx
+      ON loa_requests (guild_id, user_id, status, end_date DESC);
+    CREATE UNIQUE INDEX IF NOT EXISTS loa_requests_one_active_user_idx
+      ON loa_requests (guild_id, user_id, type)
+      WHERE status IN ('PENDING', 'APPROVED');
+    CREATE INDEX IF NOT EXISTS staff_infractions_user_idx
+      ON staff_infractions (guild_id, user_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS staff_promotions_user_idx
+      ON staff_promotions (guild_id, user_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS staff_reviews_user_idx
+      ON staff_reviews (guild_id, staff_user_id, created_at DESC);
     CREATE TABLE IF NOT EXISTS audit_logs (
       id BIGSERIAL PRIMARY KEY,
       guild_id BIGINT NOT NULL,
