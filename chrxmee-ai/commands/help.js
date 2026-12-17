@@ -10,13 +10,13 @@ const MODULES = {
   fun: {
     label: "Fun & Games",
     emoji: "<:Steam_Happy:1522345549032853515>",
-    commands: ["8ball", "coinflip", "dice", "roast", "ship", "wouldyourather", "trivia", "news", "binary", "qr", "poll", "weather", "profile-spin", "profile-melt", "profile-toast", "profile-pixelate", "profile-globe", "profile-killcam", "profile-delete"],
+    commands: ["games", "binary", "qr", "weather", "roast", "ship", "wouldyourather", "trivia", "news", "poll", "profile-spin", "profile-melt", "profile-toast", "profile-pixelate", "profile-globe", "profile-killcam", "profile-delete"],
     color: 0xf1c40f
   },
   economy: {
     label: "Economy & RPG",
     emoji: "<:agreed:1525639597135237131>",
-    commands: ["merits", "duel", "dungeon", "dungeon-prestige", "mining", "farm", "gamble", "pets", "trade"],
+    commands: ["merits", "dungeon", "dungeon-prestige", "mining", "farm", "pets", "trade"],
     color: 0x00ff00
   },
   customization: {

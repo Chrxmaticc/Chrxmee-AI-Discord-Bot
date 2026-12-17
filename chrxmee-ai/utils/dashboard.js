@@ -313,7 +313,7 @@ function mountDashboard(app, client, pool) {
           `<article class="item"><h2>${escapeHtml(entry.event_type)} · ${escapeHtml(formatDate(entry.created_at))}</h2><p class="pre">${escapeHtml(entry.details)}</p><p class="small">Actor ${escapeHtml(entry.actor_id || "unknown")} · Target ${escapeHtml(entry.target_id || "—")} · Channel ${escapeHtml(entry.channel_id || "—")}</p></article>`
         ).join("") || "<p class=\"muted\">No audit events recorded.</p>"}</div>`;
       } else if (section === "casino") {
-        rows = '<p>Coinflip, slots, and blackjack use the bot\'s existing PostgreSQL wallet through <code>/gamble</code>. Wallet balances are user-wide, not scoped to one server; balances are not shown here.</p><p class="muted">Games: <code>/gamble balance</code>, <code>/gamble slots</code>, <code>/gamble coinflip</code>, <code>/gamble blackjack</code>. Challenge players with <code>/duel connect-four</code>.</p>';
+        rows = '<p>Coinflip, slots, and blackjack use the bot\'s existing PostgreSQL wallet through <code>/games gamble</code>. Wallet balances are user-wide, not scoped to one server; balances are not shown here.</p><p class="muted">Games: <code>/games gamble balance</code>, <code>/games gamble slots</code>, <code>/games gamble coinflip</code>, <code>/games gamble blackjack</code>, <code>/games duel</code>, <code>/games connect-four</code>.</p>';
       }
       return sendHtml(res, 200, page(`${guild.name} · ${section}`,
         `<h1>${escapeHtml(guild.name)}</h1><nav class="pills">${links}</nav><section class="section">${rows}</section>`));

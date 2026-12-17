@@ -4,7 +4,7 @@ const {
   MessageFlags,
 } = require('discord.js');
 
-const gambling = require('../cogs/gambling');
+const gambling = require('../gambling');
 const { store, engine, constants } = gambling;
 const { GAME_EMOJI, EMOJI, MIN_BET, MAX_BET, COOLDOWN_SECONDS, BIG_WIN_THRESHOLD } = constants;
 

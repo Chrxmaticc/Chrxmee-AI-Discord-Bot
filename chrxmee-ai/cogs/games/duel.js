@@ -350,7 +350,7 @@ async function buildLeaderboard(pool, guildId) {
     );
     const medals = ['🥇', '🥈', '🥉'];
     const lines = result.rows.length === 0
-      ? ['No duels yet! Challenge someone with `/duel challenge`']
+      ? ['No duels yet! Challenge someone with `/games duel challenge`']
       : result.rows.map((r, i) => {
           const rank = medals[i] || `**#${i + 1}**`;
           const debt = r.debt > 0 ? ` 💸 **IN DEBT: ${r.debt}g**` : '';
@@ -376,11 +376,6 @@ module.exports = {
         .setDescription('Challenge another player to a duel')
         .addUserOption(opt => opt.setName('opponent').setDescription('Who to challenge').setRequired(true))
         .addIntegerOption(opt => opt.setName('bet').setDescription('Gold to bet (dungeon gold)').setRequired(true).setMinValue(1))
-    )
-    .addSubcommand(sub =>
-      sub.setName('connect-four')
-        .setDescription('Challenge someone to Connect Four')
-        .addUserOption(opt => opt.setName('user').setDescription('Your opponent').setRequired(true))
     )
     .addSubcommand(sub => sub.setName('stats').setDescription('View your duel stats'))
     .addSubcommand(sub => sub.setName('leaderboard').setDescription('View the duel leaderboard'))
@@ -434,12 +429,6 @@ module.exports = {
 
   async execute(interaction, client) {
     const sub = interaction.options.getSubcommand();
-    if (sub === 'connect-four') {
-      if (!interaction.guildId) {
-        return interaction.reply({ content: 'This command only works in a server.', flags: 64 }).catch(() => {});
-      }
-      return require('../cogs/games/connectFour').run(interaction);
-    }
     try {
       await interaction.deferReply({ ephemeral: false });
     } catch (err) {
@@ -506,7 +495,7 @@ module.exports = {
     // ── SHOP ───────────────────────────────────────────────
     if (sub === 'shop') {
       if (data.debt > 0) {
-        return interaction.editReply(`❌ You're in debt (**${data.debt}g**)! Pay it off with \`/duel pay\` before shopping.`);
+        return interaction.editReply(`❌ You're in debt (**${data.debt}g**)! Pay it off with \`/games duel pay\` before shopping.`);
       }
 
       const armorLines = DUEL_ARMORS.map(a => {
@@ -663,7 +652,7 @@ module.exports = {
       const item = interaction.options.getString('item');
       const [type, id] = item.split('_');
       const invKey = `${type}_${id}`;
-      if (!data.inventory.includes(invKey)) return interaction.editReply(`❌ You don't own that item! Visit \`/duel shop\`.`);
+      if (!data.inventory.includes(invKey)) return interaction.editReply(`❌ You don't own that item! Visit \`/games duel shop\`.`);
 
       if (type === 'armor') {
         const armor = DUEL_ARMORS.find(a => a.id === id);
@@ -1037,7 +1026,7 @@ async function finalizeDuel(msg, client, guildId, userAId, userAName, userBId, u
     await saveStats(client.pool, loserId, guildId, loserName, loserDuel).catch(() => {});
   }
 
-  const debtLine = debtAdded > 0 ? `\n\n💸 **${loserName}** couldn't cover the full bet and is now in **debt for ${debtAdded}g**!\n⚠️ Debt grows at **5% per day** until paid off with \`/duel pay\`.` : '';
+  const debtLine = debtAdded > 0 ? `\n\n💸 **${loserName}** couldn't cover the full bet and is now in **debt for ${debtAdded}g**!\n⚠️ Debt grows at **5% per day** until paid off with \`/games duel pay\`.` : '';
 
   await msg.edit({
     embeds: [new EmbedBuilder()

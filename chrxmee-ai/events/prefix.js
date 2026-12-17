@@ -16,6 +16,8 @@ module.exports = {
 
     const client = message.client;
     const pool = client.pool;
+    const userId = message.author.id;
+    const guildId = message.guildId;
     
     // ─── SELF PREFIX (premium only) ───
     let selfPrefix = null;
@@ -202,7 +204,29 @@ module.exports = {
       client.prefixCommands = commands;
     }
 
-    const command = client.prefixCommands.get(commandName);
+    const GAME_GROUP_ALIASES = { duel: "duel", gamble: "gamble", bomb: "bomb", juul: "juul" };
+    const GAME_DIRECT_ALIASES = { coinflip: "coinflip", dice: "dice", "8ball": "8ball" };
+    let command = client.prefixCommands.get(commandName);
+    let gameGroup = null;
+    let gameSubcommand = null;
+    if (!command && (GAME_GROUP_ALIASES[commandName] || GAME_DIRECT_ALIASES[commandName])) {
+      command = client.prefixCommands.get("games");
+      if (command) {
+        if (GAME_GROUP_ALIASES[commandName]) {
+          gameGroup = GAME_GROUP_ALIASES[commandName];
+          gameSubcommand = args.shift() || null;
+        } else {
+          gameSubcommand = GAME_DIRECT_ALIASES[commandName];
+        }
+      }
+    } else if (command && commandName === "games") {
+      if (GAME_GROUP_ALIASES[args[0]]) {
+        gameGroup = args.shift();
+        gameSubcommand = args.shift() || null;
+      } else {
+        gameSubcommand = args.shift() || null;
+      }
+    }
     if (!command) return;
 
     // ─── COMMAND ACCESS CHECK (per-server, with reasons) ───
@@ -294,9 +318,10 @@ module.exports = {
         return message.reply(`${E.error} done.`);
       },
       options: {
-        getSubcommand: () => args[0] || null,
+        getSubcommandGroup: () => gameGroup,
+        getSubcommand: () => gameSubcommand || args[0] || null,
         getString: () => args.join(" ") || null,
-        getInteger: () => parseInt(args.join(" ")) || null,
+        getInteger: () => { const last = args[args.length - 1]; const value = parseInt(last); return Number.isFinite(value) ? value : null; },
         getBoolean: () => args[0] === "true",
         getUser: () => message.mentions.users.first() || null,
         getChannel: () => message.mentions.channels.first() || null,

@@ -89,12 +89,12 @@ module.exports = {
         .setTitle(`${E.ai} pass the package bomb`)
         .setDescription(
           `**all commands:**\n` +
-          `\`/bomb lobby\` — create a lobby\n` +
-          `\`/bomb cancel\` — delete your lobby\n` +
-          `\`/bomb check\` — see how many players\n` +
-          `\`/bomb start\` — start game (2+ players)\n` +
-          `\`/bomb invite @user\` — invite someone\n` +
-          `\`/bomb pass\` — pass the package (50% explode)`
+          `\`/games bomb lobby\` — create a lobby\n` +
+          `\`/games bomb cancel\` — delete your lobby\n` +
+          `\`/games bomb check\` — see how many players\n` +
+          `\`/games bomb start\` — start game (2+ players)\n` +
+          `\`/games bomb invite @user\` — invite someone\n` +
+          `\`/games bomb pass\` — pass the package (50% explode)`
         )
         .setFooter({ text: "don't hold it too long" })
         .setTimestamp();
@@ -104,7 +104,7 @@ module.exports = {
     // lobby create
     if (sub === "lobby") {
       if (lobbies.has(guildId)) {
-        return interaction.editReply(`${E.error} a lobby already exists. use \`/b cancel\` to delete it.`);
+        return interaction.editReply(`${E.error} a lobby already exists. use \`/games bomb cancel\` to delete it.`);
       }
 
       lobbies.set(guildId, {
@@ -117,7 +117,7 @@ module.exports = {
         gameInterval: null,
       });
 
-      return interaction.editReply(`${E.success} **pass the package bomb** lobby created! use \`/b invite @user\` to add players.`);
+      return interaction.editReply(`${E.success} **pass the package bomb** lobby created! use \`/games bomb invite @user\` to add players.`);
     }
 
     // cancel
@@ -132,7 +132,7 @@ module.exports = {
     // check
     if (sub === "check") {
       const lobby = getLobby(guildId);
-      if (!lobby) return interaction.editReply(`${E.error} no lobby found. use \`/b lobby\` first.`);
+      if (!lobby) return interaction.editReply(`${E.error} no lobby found. use \`/games bomb lobby\` first.`);
       const count = lobby.players.length;
       return interaction.editReply(`${E.ai} there ${count === 1 ? "is" : "are"} **${count}** player${count === 1 ? "" : "s"} in the lobby.`);
     }
@@ -140,7 +140,7 @@ module.exports = {
     // invite
     if (sub === "invite") {
       const lobby = getLobby(guildId);
-      if (!lobby) return interaction.editReply(`${E.error} no lobby found. use \`/b lobby\` first.`);
+      if (!lobby) return interaction.editReply(`${E.error} no lobby found. use \`/games bomb lobby\` first.`);
       if (lobby.hostId !== userId) return interaction.editReply(`${E.error} only the host can invite.`);
       const target = interaction.options.getUser("user");
       if (!target) return interaction.editReply(`${E.error} please mention a user.`);
@@ -198,7 +198,7 @@ module.exports = {
     // start
     if (sub === "start") {
       const lobby = getLobby(guildId);
-      if (!lobby) return interaction.editReply(`${E.error} no lobby found. use \`/b lobby\` first.`);
+      if (!lobby) return interaction.editReply(`${E.error} no lobby found. use \`/games bomb lobby\` first.`);
       if (lobby.hostId !== userId) return interaction.editReply(`${E.error} only the host can start.`);
       if (lobby.players.length < 2) return interaction.editReply(`${E.error} you need at least **2** players.`);
       if (lobby.active) return interaction.editReply(`${E.error} game already running.`);
@@ -213,7 +213,7 @@ module.exports = {
       const startTurn = () => {
         const holder = lobby.currentHolder;
         const holderMember = interaction.guild.members.cache.get(holder);
-        interaction.channel.send(`${packageEmoji} **${holderMember ? holderMember.displayName : "someone"}** has the package! use \`/b pass\` before it explodes! ⏰`).catch(() => {});
+        interaction.channel.send(`${packageEmoji} **${holderMember ? holderMember.displayName : "someone"}** has the package! use \`/games bomb pass\` before it explodes! ⏰`).catch(() => {});
 
         // set timeout for 10 seconds
         lobby.gameTimeout = setTimeout(() => {
@@ -231,8 +231,8 @@ module.exports = {
     // pass
     if (sub === "pass") {
       const lobby = getLobby(guildId);
-      if (!lobby) return interaction.editReply(`${E.error} no lobby found. use \`/b lobby\` first.`);
-      if (!lobby.active) return interaction.editReply(`${E.error} no game running. start one with \`/b start\`.`);
+      if (!lobby) return interaction.editReply(`${E.error} no lobby found. use \`/games bomb lobby\` first.`);
+      if (!lobby.active) return interaction.editReply(`${E.error} no game running. start one with \`/games bomb start\`.`);
       if (lobby.currentHolder !== userId) return interaction.editReply(`${E.error} you don't have the package! wait for it to be passed to you.`);
 
       // clear current timeout
@@ -256,7 +256,7 @@ module.exports = {
       const nextHolder = otherPlayers[Math.floor(Math.random() * otherPlayers.length)];
       lobby.currentHolder = nextHolder;
       const nextMember = interaction.guild.members.cache.get(nextHolder);
-      await interaction.editReply(`${E.success} passed the package to **${nextMember ? nextMember.displayName : "someone"}**! use \`/b pass\` before it explodes!`);
+      await interaction.editReply(`${E.success} passed the package to **${nextMember ? nextMember.displayName : "someone"}**! use \`/games bomb pass\` before it explodes!`);
 
       // reset timer
       lobby.gameTimeout = setTimeout(() => {

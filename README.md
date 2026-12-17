@@ -41,8 +41,7 @@ Set `NODE_ENV=production` or an HTTPS `DASHBOARD_BASE_URL` so session cookies us
 ### Staff, protection, and casino
 - `/staff` manages staff profiles, duty clock in/out, status, infractions, promotions, reviews, points (`leaderboard`, `give`, `reset`, `configure`), activity checks (`start`, `view`, `end`), and leave requests (`request`, `view`, `list`).
 - `/pingprotection` manages protected users/roles, allowlists, thresholds, escalation rules, retention, history panels, and `toggle` to pause protection for yourself for 15 minutes.
-- `/gamble` handles coinflip, slots, blackjack, and the other casino games using the existing `gamble_wallet` PostgreSQL table.
-- `/duel connect-four` runs a button-based Connect Four game in memory and expires after 60 seconds of inactivity.
+- `/games` is the minigame hub: `gamble` (coinflip, slots, blackjack, and other casino games using `gamble_wallet`), `duel` (challenges, gear, stats, debt), `bomb`, `juul`, `connect-four`, `coinflip`, `dice`, and `8ball`. Connect Four runs in memory and expires after 60 seconds of inactivity. Old prefix names like `!duel`, `!gamble`, `!bomb`, `!juul`, `!coinflip`, `!dice`, and `!8ball` still route to `/games`.
 - Global commands are kept at or below Discord's 100-command cap; `deploy-commands.js` refuses to run if the limit is exceeded.
 
 ## External Dependencies

@@ -419,7 +419,7 @@ module.exports = {
         .setTitle(`${E.settings} juul minigame setup`)
         .setDescription(
           `hey, to setup this "juul" minigame, just realize this is fictional and not real life, we are not sponsoring with juul companies or other bs that uses nicotine.\n\n` +
-          `type \`/juul verify\` (or \`!juul verify\` if using prefix) to verify and enable the minigame.\n` +
+          `type \`/games juul verify\` (or \`!juul verify\` if using prefix) to verify and enable the minigame.\n` +
           `only people with **manage messages** can verify.`
         )
         .setFooter({ text: "this is a fictional minigame, not real vaping" });
@@ -512,7 +512,7 @@ module.exports = {
 
     // require verified
     if (!config.verified && sub !== "setup" && sub !== "verify") {
-      return interaction.editReply(`${E.error} juul minigame is not verified. use /juul setup first.`);
+      return interaction.editReply(`${E.error} juul minigame is not verified. use /games juul setup first.`);
     }
 
     // hostage
@@ -537,7 +537,7 @@ module.exports = {
         return interaction.editReply(`${EXPLOSION_EMOJI} kaboom bih! just kidding but it exploded, ggs. wait ${msToTime(config.respawn_seconds * 1000)}.`);
       }
       if (state.holder_id !== userId) return interaction.editReply(`${E.error} you don't have the juul.`);
-      if (user.hands_broken || user.throat_melted) return interaction.editReply(`${E.error} you can't hit — ${user.hands_broken ? "your hands are exploded" : "your throat is melted"}. use /juul heal.`);
+      if (user.hands_broken || user.throat_melted) return interaction.editReply(`${E.error} you can't hit — ${user.hands_broken ? "your hands are exploded" : "your throat is melted"}. use /games juul heal.`);
 
       const hitCdKey = `hit-${guildId}-${userId}`;
       const lastHit = client.juulCooldowns.get(hitCdKey) || 0;
@@ -620,7 +620,7 @@ module.exports = {
       client.juulCooldowns.set(hitCdKey, now);
 
       let reply = `${E.success} ight u took a hit of the ${JUUL_EMOJI} **juul**. battery: ${getBatteryEmoji(newBattery)} (${newBattery}%). +${hitsEarned} Hits.`;
-      if (medicalEvent === "throat") reply += `\n${E.angry} YOUR THROAT MELTED! medical bill: **${config.medical_throat_cost} Hits**. use /juul heal.`;
+      if (medicalEvent === "throat") reply += `\n${E.angry} YOUR THROAT MELTED! medical bill: **${config.medical_throat_cost} Hits**. use /games juul heal.`;
       if (brokenNow) {
         if (betrayalBreak) {
           client.juulCooldowns.set(`steal-${guildId}-${userId}`, now + 60000);
@@ -651,7 +651,7 @@ module.exports = {
       if (state.broken || state.dead_but_not_broken) return interaction.editReply(`${E.error} juul is broken or dead.`);
       if (state.holder_id !== userId) return interaction.editReply(`${E.error} you don't have the juul.`);
       if (state.battery >= 100) return interaction.editReply(`${E.error} battery already full.`);
-      if (user.hands_broken) return interaction.editReply(`${E.error} you can't charge — your hands are exploded. use /juul heal.`);
+      if (user.hands_broken) return interaction.editReply(`${E.error} you can't charge — your hands are exploded. use /games juul heal.`);
 
       const chargeCdKey = `charge-${guildId}-${userId}`;
       const lastCharge = client.juulCooldowns.get(chargeCdKey) || 0;
@@ -684,7 +684,7 @@ module.exports = {
       client.juulCooldowns.set(chargeCdKey, now);
 
       let reply = `${E.success} charged to **${newBattery}%** ${getBatteryEmoji(newBattery)} (cd ${cdSeconds}s)`;
-      if (chargerExploded) reply += `\n${EXPLOSION_EMOJI} YOUR CHARGER EXPLODED! your hands are gone. medical bill: **${config.medical_hand_cost} Hits**. use /juul heal.`;
+      if (chargerExploded) reply += `\n${EXPLOSION_EMOJI} YOUR CHARGER EXPLODED! your hands are gone. medical bill: **${config.medical_hand_cost} Hits**. use /games juul heal.`;
       return interaction.editReply(reply);
     }
 
@@ -733,7 +733,7 @@ module.exports = {
       const flavor = interaction.options.getString("name");
       if (!FLAVORS[flavor]) return interaction.editReply(`${E.error} invalid flavor.`);
       if (!user.owned_flavors.includes(flavor) && flavor !== "classic") {
-        return interaction.editReply(`${E.error} you don't own that flavor. buy it from /juul shop.`);
+        return interaction.editReply(`${E.error} you don't own that flavor. buy it from /games juul shop.`);
       }
       await saveJuulState(pool, guildId, { current_flavor: flavor, last_action_at: now });
       return interaction.editReply(`${E.success} flavor changed to **${FLAVORS[flavor].label}** ${JUUL_EMOJI}`);
@@ -750,7 +750,7 @@ module.exports = {
           { name: "chargers", value: `copper_charger — ${SHOP_ITEMS.copper_charger.cost}\ngold_charger — ${SHOP_ITEMS.gold_charger.cost}\ndiamond_charger — ${SHOP_ITEMS.diamond_charger.cost}\nsolar_charger — ${SHOP_ITEMS.solar_charger.cost}`, inline: true },
           { name: "flavors", value: Object.entries(FLAVORS).map(([k, v]) => `${k} — ${v.cost} Hits`).join("\n"), inline: true }
         )
-        .setFooter({ text: "use /juul buy <item>" });
+        .setFooter({ text: "use /games juul buy <item>" });
       return interaction.editReply({ embeds: [embed] });
     }
 
