@@ -1,8 +1,12 @@
 const { raidMode, store, modlog } = require('../cogs/moderation');
+const protectionStore = require('../cogs/protection/store');
 
 module.exports = {
   name: 'guildMemberAdd',
   async execute(member) {
+    await protectionStore.markMemberJoined(member.guild.id, member.id).catch((error) =>
+      console.error('[ping protection] member rejoin cleanup failed:', error.message)
+    );
     const config = store.getConfig(member.guild.id);
     if (!config.enabled) return;
 

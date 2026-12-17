@@ -44,6 +44,52 @@ module.exports = {
       return engine.handleDmCodeModal(interaction).catch(() => {});
     }
 
+    /* ping-protection history panels */
+    const protectionStore = require('../cogs/protection/store');
+    const protectionPanels = require('../cogs/protection/panels');
+    const isAdmin = interaction.memberPermissions?.has('Administrator');
+    const canManageProtection = isAdmin || interaction.memberPermissions?.has('ManageGuild');
+
+    if (interaction.isStringSelectMenu() && interaction.customId.startsWith('protection-panel:')) {
+      const [, guildId, targetId] = interaction.customId.split(':');
+      if (!canManageProtection || interaction.guildId !== guildId) {
+        return interaction.reply({ content: 'You cannot manage this protection panel.', ephemeral: true });
+      }
+      const view = interaction.values[0];
+      if (view === 'delete' && !isAdmin) {
+        return interaction.reply({ content: 'Only administrators can delete protection history.', ephemeral: true });
+      }
+      const target = await client.users.fetch(targetId).catch(() => null);
+      if (!target) return interaction.reply({ content: 'That user could not be found.', ephemeral: true });
+      return interaction.update(await protectionPanels.render(client, guildId, target, view));
+    }
+
+    if (interaction.isButton() && interaction.customId.startsWith('protection-purge-')) {
+      const [action, guildId, targetId] = interaction.customId.slice('protection-purge-'.length).split(':');
+      if (!isAdmin || interaction.guildId !== guildId) {
+        return interaction.reply({ content: 'Only a server administrator can confirm this deletion.', ephemeral: true });
+      }
+      if (action === 'cancel') {
+        const target = await client.users.fetch(targetId).catch(() => null);
+        if (!target) return interaction.update({ content: 'The panel is no longer available.', embeds: [], components: [] });
+        return interaction.update(await protectionPanels.render(client, guildId, target));
+      }
+      if (action === 'confirm') {
+        try {
+          await protectionStore.removeMemberHistory(guildId, targetId);
+          return interaction.update({
+            content: 'Ping and ping-moderation history for this user was deleted.',
+            embeds: [],
+            components: [],
+            allowedMentions: { parse: [] },
+          });
+        } catch (error) {
+          console.error('[ping protection] history deletion failed:', error.message);
+          return interaction.reply({ content: 'Protection history could not be deleted.', ephemeral: true });
+        }
+      }
+    }
+
     /* ═══════════ autocomplete ═══════════ */
 
     if (interaction.isAutocomplete()) {

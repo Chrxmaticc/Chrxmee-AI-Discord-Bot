@@ -26,7 +26,11 @@ async function ensureTables() {
       ADD COLUMN IF NOT EXISTS ping_ignored_users JSONB NOT NULL DEFAULT '[]'::jsonb,
       ADD COLUMN IF NOT EXISTS ping_ignored_roles JSONB NOT NULL DEFAULT '[]'::jsonb,
       ADD COLUMN IF NOT EXISTS ping_ignored_channels JSONB NOT NULL DEFAULT '[]'::jsonb,
-      ADD COLUMN IF NOT EXISTS ping_max_mentions INTEGER NOT NULL DEFAULT 5
+      ADD COLUMN IF NOT EXISTS ping_max_mentions INTEGER NOT NULL DEFAULT 5,
+      ADD COLUMN IF NOT EXISTS ping_moderation_rules JSONB NOT NULL DEFAULT '[]'::jsonb,
+      ADD COLUMN IF NOT EXISTS ping_moderation_window_hours INTEGER NOT NULL DEFAULT 168,
+      ADD COLUMN IF NOT EXISTS ping_history_retention_days INTEGER NOT NULL DEFAULT 84,
+      ADD COLUMN IF NOT EXISTS ping_retain_leaver_history BOOLEAN NOT NULL DEFAULT FALSE
   `);
   await pool.query(`
     CREATE TABLE IF NOT EXISTS staff_points (
@@ -110,8 +114,21 @@ async function ensureTables() {
       disabled_until TIMESTAMPTZ,
       PRIMARY KEY (guild_id, user_id)
     );
+    CREATE TABLE IF NOT EXISTS ping_protection_leavers (
+      guild_id BIGINT NOT NULL,
+      user_id BIGINT NOT NULL,
+      left_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      PRIMARY KEY (guild_id, user_id)
+    );
     CREATE INDEX IF NOT EXISTS ping_history_guild_created_idx
       ON ping_history (guild_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS ping_history_actor_created_idx
+      ON ping_history (guild_id, actor_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS ping_history_target_created_idx
+      ON ping_history (guild_id, target_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS ping_audit_actor_created_idx
+      ON audit_logs (guild_id, actor_id, created_at DESC)
+      WHERE event_type = 'ping_moderation_action';
   `);
 }
 
@@ -154,6 +171,84 @@ async function isProtectionPaused(guildId, userId) {
     [guildId, userId]
   );
   return result.rowCount > 0;
+}
+
+async function recordPing(guildId, actorId, targetId, messageId, channelId) {
+  requirePool();
+  const settings = await getGuildSettings(guildId);
+  const retentionDays = Math.max(1, Math.min(Number(settings?.ping_history_retention_days) || 84, 365));
+  await pool.query(
+    `INSERT INTO ping_history (guild_id, actor_id, target_id, message_id, channel_id)
+     VALUES ($1, $2, $3, $4, $5)`,
+    [guildId, actorId, targetId, messageId || null, channelId || null]
+  );
+  await pool.query(
+    `DELETE FROM ping_history
+     WHERE guild_id = $1
+       AND (
+         created_at < NOW() - ($2::integer * INTERVAL '1 day')
+         OR id NOT IN (
+           SELECT id FROM ping_history
+           WHERE guild_id = $1
+           ORDER BY created_at DESC, id DESC
+           LIMIT 2000
+         )
+       )`,
+    [guildId, retentionDays]
+  );
+}
+
+async function removeMemberHistory(guildId, userId) {
+  requirePool();
+  await pool.query(
+    "DELETE FROM ping_history WHERE guild_id = $1 AND (actor_id = $2 OR target_id = $2)",
+    [guildId, userId]
+  );
+  await pool.query(
+    "DELETE FROM audit_logs WHERE guild_id = $1 AND event_type = 'ping_moderation_action' AND (actor_id = $2 OR target_id = $2)",
+    [guildId, userId]
+  );
+  await pool.query(
+    "DELETE FROM ping_protection_leavers WHERE guild_id = $1 AND user_id = $2",
+    [guildId, userId]
+  );
+}
+
+async function markMemberLeft(guildId, userId) {
+  requirePool();
+  const settings = await getGuildSettings(guildId);
+  const retentionDays = Math.max(1, Math.min(Number(settings?.ping_history_retention_days) || 84, 365));
+  await pool.query(
+    "DELETE FROM ping_history WHERE guild_id = $1 AND created_at < NOW() - ($2::integer * INTERVAL '1 day')",
+    [guildId, retentionDays]
+  );
+  await pool.query(
+    `DELETE FROM audit_logs
+     WHERE guild_id = $1 AND event_type = 'ping_moderation_action'
+       AND created_at < NOW() - ($2::integer * INTERVAL '1 day')`,
+    [guildId, retentionDays]
+  );
+  await pool.query(
+    "DELETE FROM ping_protection_leavers WHERE guild_id = $1 AND left_at < NOW() - ($2::integer * INTERVAL '1 day')",
+    [guildId, retentionDays]
+  );
+  if (!settings?.ping_retain_leaver_history) {
+    return removeMemberHistory(guildId, userId);
+  }
+  await pool.query(
+    `INSERT INTO ping_protection_leavers (guild_id, user_id, left_at)
+     VALUES ($1, $2, NOW())
+     ON CONFLICT (guild_id, user_id) DO UPDATE SET left_at = NOW()`,
+    [guildId, userId]
+  );
+}
+
+async function markMemberJoined(guildId, userId) {
+  requirePool();
+  await pool.query(
+    "DELETE FROM ping_protection_leavers WHERE guild_id = $1 AND user_id = $2",
+    [guildId, userId]
+  );
 }
 
 async function logProtection(client, guild, eventType, details = {}) {
@@ -203,5 +298,9 @@ module.exports = {
   invalidateGuildSettings,
   addStaffPoints,
   isProtectionPaused,
+  recordPing,
+  removeMemberHistory,
+  markMemberLeft,
+  markMemberJoined,
   logProtection,
 };

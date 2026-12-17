@@ -1,8 +1,12 @@
 const { store, modlog } = require('../cogs/moderation');
+const protectionStore = require('../cogs/protection/store');
 
 module.exports = {
   name: 'guildMemberRemove',
   async execute(member) {
+    await protectionStore.markMemberLeft(member.guild.id, member.id).catch((error) =>
+      console.error('[ping protection] member leave retention failed:', error.message)
+    );
     const config = store.getConfig(member.guild.id);
     if (!config.enabled) return;
 

@@ -1,4 +1,5 @@
 const store = require("../cogs/protection/store");
+const pingModeration = require("../cogs/protection/moderation");
 
 const violationCooldowns = new Map();
 const MAX_COOLDOWNS = 500;
@@ -39,10 +40,14 @@ module.exports = {
       const shouldNotify = (violationCooldowns.get(key) || 0) <= Date.now();
       if (shouldNotify) setCooldown(key, Date.now() + 5000);
       await message.delete().catch(() => {});
-      await client.pool.query(
-        `INSERT INTO ping_history (guild_id, actor_id, target_id, message_id, channel_id)
-         VALUES ($1, $2, $3, $4, $5)`,
-        [message.guild.id, message.author.id, target.id, message.id, message.channelId]
+      await pingModeration.handleViolation(
+        client,
+        message.guild,
+        message.member,
+        message.author.id,
+        target.id,
+        message.id,
+        message.channelId
       );
       await store.logProtection(client, message.guild, "protected_ping", {
         actorId: message.author.id,
