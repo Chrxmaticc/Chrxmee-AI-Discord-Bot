@@ -92,6 +92,11 @@ if (!process.env.CLIENT_ID) {
   process.exit(1);
 }
 
+if (commands.length > 100) {
+  console.error(`ERROR: ${commands.length} commands loaded, but Discord allows at most 100 global commands. Merge new actions into existing commands before deploying.`);
+  process.exit(1);
+}
+
 const rest = new REST({ version: "10" }).setToken(process.env.BOT_TOKEN);
 
 (async () => {
@@ -109,5 +114,6 @@ const rest = new REST({ version: "10" }).setToken(process.env.BOT_TOKEN);
   } catch (err) {
     console.error("\nREGISTRATION FAILED:");
     console.error(err.message || err);
+    process.exitCode = 1;
   }
 })();

@@ -28,7 +28,7 @@ const MODULES = {
   moderation: {
     label: "Moderation",
     emoji: "<:Admin_Badge:1527194281234665622>",
-    commands: ["antinuke", "shadow-logs", "givelogs", "keyword-responder", "uwuify", "say", "snipe"],
+    commands: ["antinuke", "staff", "pingprotection", "shadow-logs", "givelogs", "keyword-responder", "uwuify", "say", "snipe"],
     color: 0xff0000
   },
   utility: {

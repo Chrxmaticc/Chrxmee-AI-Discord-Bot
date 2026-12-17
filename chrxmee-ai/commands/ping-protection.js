@@ -1,4 +1,4 @@
-const { SlashCommandBuilder, PermissionFlagsBits, EmbedBuilder } = require("discord.js");
+const { SlashCommandBuilder, PermissionFlagsBits, EmbedBuilder, MessageFlags } = require("discord.js");
 const protectionStore = require("../cogs/protection/store");
 
 const ARRAY_COLUMNS = {
@@ -8,6 +8,58 @@ const ARRAY_COLUMNS = {
   "ignore-role": "ping_ignored_roles",
   "ignore-channel": "ping_ignored_channels",
 };
+
+const toggleCooldowns = new Map();
+const MAX_TOGGLE_COOLDOWNS = 500;
+const TOGGLE_COOLDOWN_MS = 60_000;
+const TOGGLE_PAUSE_MS = 15 * 60_000;
+
+function rememberToggleCooldown(key, expiresAt) {
+  if (toggleCooldowns.size >= MAX_TOGGLE_COOLDOWNS && !toggleCooldowns.has(key)) {
+    toggleCooldowns.delete(toggleCooldowns.keys().next().value);
+  }
+  toggleCooldowns.set(key, expiresAt);
+}
+
+async function toggleProtection(interaction) {
+  const deferred = await interaction.deferReply({ flags: MessageFlags.Ephemeral }).then(() => true).catch(() => false);
+  if (!deferred) return;
+  const key = `${interaction.guildId}:${interaction.user.id}`;
+  const now = Date.now();
+  const nextAllowed = toggleCooldowns.get(key) || 0;
+  if (nextAllowed > now) {
+    return interaction.editReply({
+      content: `You can change this setting again <t:${Math.ceil(nextAllowed / 1000)}:R>.`,
+    });
+  }
+  const settings = await protectionStore.getGuildSettings(interaction.guildId);
+  if (!settings?.ping_protection_enabled) {
+    return interaction.editReply({ content: "Ping protection is not enabled in this server." });
+  }
+  const isProtected = (settings.ping_protected_users || []).includes(interaction.user.id) ||
+    interaction.member.roles.cache.some((role) => (settings.ping_protected_roles || []).includes(role.id));
+  if (!isProtected) {
+    return interaction.editReply({ content: "You are not on the protected users or roles list." });
+  }
+  const result = await interaction.client.pool.query(
+    `INSERT INTO ping_protection_toggles (guild_id, user_id, disabled_until)
+     VALUES ($1, $2, $3)
+     ON CONFLICT (guild_id, user_id)
+     DO UPDATE SET disabled_until = CASE
+       WHEN ping_protection_toggles.disabled_until > NOW() THEN NULL
+       ELSE EXCLUDED.disabled_until
+     END
+     RETURNING disabled_until`,
+    [interaction.guildId, interaction.user.id, new Date(now + TOGGLE_PAUSE_MS)]
+  );
+  rememberToggleCooldown(key, now + TOGGLE_COOLDOWN_MS);
+  const disabledUntil = result.rows[0].disabled_until;
+  return interaction.editReply({
+    content: disabledUntil
+      ? `Ping protection paused until <t:${Math.floor(new Date(disabledUntil).getTime() / 1000)}:R>.`
+      : "Ping protection is enabled for you again.",
+  });
+}
 
 module.exports = {
   data: new SlashCommandBuilder()
@@ -74,7 +126,7 @@ module.exports = {
     const subcommand = interaction.options.getSubcommand();
     const subcommandGroup = interaction.options.getSubcommandGroup(false);
     if (subcommand === "toggle") {
-      return require("./ping-toggle").execute(interaction);
+      return toggleProtection(interaction);
     }
     const canManage = interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild) ||
       interaction.memberPermissions?.has(PermissionFlagsBits.Administrator);

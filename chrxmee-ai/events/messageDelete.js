@@ -27,10 +27,12 @@ module.exports = {
     if (channelSnipes.length > 5) channelSnipes.pop();
     client.snipes.set(message.channelId, channelSnipes);
 
+    const contentLength = (message.content || "").length;
+    const attachmentCount = message.attachments?.size || 0;
     await protectionStore.logProtection(client, message.guild, "message_delete", {
       actorId: message.author?.id,
       channelId: message.channelId,
-      details: `Deleted message by ${message.author?.tag || "unknown"} in #${message.channel?.name || "unknown"}: ${(message.content || "(no text)").slice(0, 700)}`,
+      details: `Deleted message by ${message.author?.tag || "unknown"} in #${message.channel?.name || "unknown"} (${contentLength} characters, ${attachmentCount} attachment(s)).`,
     }).catch((error) => console.error("[protection] deleted-message logging failed:", error.message));
   },
 };

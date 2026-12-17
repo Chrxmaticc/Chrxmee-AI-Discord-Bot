@@ -1,4 +1,4 @@
-const { EmbedBuilder } = require("discord.js");
+const { EmbedBuilder, PermissionFlagsBits } = require("discord.js");
 
 const { engine } = require('../cogs/verification');
 
@@ -73,8 +73,7 @@ module.exports = {
 
     if (interaction.isButton() && interaction.customId.startsWith("staff-loa:")) {
       const [, action, requestId] = interaction.customId.split(":");
-      if (!interaction.guildId || !interaction.memberPermissions?.has("ManageGuild") &&
-          !interaction.memberPermissions?.has("Administrator")) {
+      if (!interaction.guildId || !interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild)) {
         return interaction.reply({ content: "Manage Server permission is required to review leave requests.", ephemeral: true });
       }
       if (action === "deny") {
@@ -114,8 +113,7 @@ module.exports = {
     }
 
     if (interaction.isModalSubmit() && interaction.customId.startsWith("staff-loa-deny:")) {
-      if (!interaction.guildId || !interaction.memberPermissions?.has("ManageGuild") &&
-          !interaction.memberPermissions?.has("Administrator")) {
+      if (!interaction.guildId || !interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild)) {
         return interaction.reply({ content: "Manage Server permission is required to review leave requests.", ephemeral: true });
       }
       const requestId = interaction.customId.split(":")[1];
@@ -135,16 +133,11 @@ module.exports = {
       return interaction.update({ embeds: embed ? [embed] : [], components: [] });
     }
 
-    if (interaction.isModalSubmit() && interaction.customId.startsWith("staff-context-infraction:")) {
-      const targetId = interaction.customId.split(":")[1];
-      return require("../commands/context-actions").submitInfraction(interaction, targetId);
-    }
-
     /* ping-protection history panels */
     const protectionStore = require('../cogs/protection/store');
     const protectionPanels = require('../cogs/protection/panels');
-    const isAdmin = interaction.memberPermissions?.has('Administrator');
-    const canManageProtection = isAdmin || interaction.memberPermissions?.has('ManageGuild');
+    const isAdmin = interaction.memberPermissions?.has(PermissionFlagsBits.Administrator) || false;
+    const canManageProtection = isAdmin || Boolean(interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild));
 
     if (interaction.isStringSelectMenu() && interaction.customId.startsWith('protection-panel:')) {
       const [, guildId, targetId] = interaction.customId.split(':');

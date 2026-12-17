@@ -6,6 +6,13 @@ const STATE_TTL_MS = 10 * 60 * 1000;
 const MAX_ENTRIES = 500;
 const sessions = new Map();
 const oauthStates = new Map();
+
+const authLimiter = rateLimit({
+  windowMs: 10 * 60_000,
+  limit: 60,
+  standardHeaders: true,
+  legacyHeaders: false,
+});
 const dashboardRequestLimiter = rateLimit({
   windowMs: 60_000,
   limit: 30,
@@ -13,10 +20,54 @@ const dashboardRequestLimiter = rateLimit({
   legacyHeaders: false,
 });
 
+const SECURITY_HEADERS = {
+  "X-Content-Type-Options": "nosniff",
+  "X-Frame-Options": "DENY",
+  "Referrer-Policy": "no-referrer",
+  "Content-Security-Policy":
+    "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+  "Cache-Control": "no-store",
+};
+
+const STYLE = `
+:root{color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;background:#080d19;color:#e6ecf7;font:15px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+a{color:#a5b4fc;text-decoration:none}
+a:hover{text-decoration:underline}
+.wrap{max-width:1040px;margin:0 auto;padding:32px 20px 64px}
+.top{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:28px}
+.brand{font-size:20px;font-weight:700;color:#f8fafc}
+.nav{display:flex;flex-wrap:wrap;gap:14px;font-size:14px}
+h1{font-size:28px;margin:0 0 8px}
+h2{font-size:17px;margin:22px 0 8px}
+.card,.item{display:block;background:#111a2e;border:1px solid #24314f;border-radius:14px;padding:18px}
+.card:hover{border-color:#6366f1;text-decoration:none}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:14px}
+.pills{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 20px}
+.pill{background:#17223b;border:1px solid #2c3b5d;border-radius:9px;padding:7px 12px;color:#cbd5e1;font-size:14px}
+.pill.active{border-color:#818cf8;color:#c7d2fe}
+.section{background:#0d1424;border:1px solid #1e2a45;border-radius:16px;padding:22px}
+.item{margin-top:10px}
+.muted{color:#94a3b8}
+.small{font-size:12px;color:#7c8aa5;margin:6px 0 0}
+.pre{white-space:pre-wrap;margin:8px 0 0;color:#cbd5e1}
+.btn{display:inline-block;background:#4f46e5;color:#fff;border-radius:9px;padding:9px 15px;font-weight:600}
+.btn:hover{text-decoration:none;background:#4338ca}
+code{background:#17223b;border-radius:6px;padding:1px 5px;font-size:13px}
+.error{color:#fca5a5}
+`;
+
 function escapeHtml(value) {
   return String(value ?? "").replace(/[&<>"']/g, (char) => ({
     "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
   })[char]);
+}
+
+function formatDate(value) {
+  const date = value ? new Date(value) : null;
+  if (!date || Number.isNaN(date.getTime())) return "—";
+  return date.toLocaleString("en-US", { dateStyle: "medium", timeStyle: "short", timeZone: "UTC" }) + " UTC";
 }
 
 function cookieValue(req, name) {
@@ -35,34 +86,61 @@ function saveEntry(map, key, value) {
   map.set(key, value);
 }
 
-function sessionFrom(req, res) {
+function applySecurityHeaders(res) {
+  res.set(SECURITY_HEADERS);
+}
+
+function sendHtml(res, status, html) {
+  applySecurityHeaders(res);
+  return res.status(status).type("html").send(html);
+}
+
+function redirect(res, location) {
+  applySecurityHeaders(res);
+  return res.redirect(location);
+}
+
+function page(title, content) {
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(title)} · Chrxmee</title><style>${STYLE}</style></head><body><main class="wrap"><header class="top"><a class="brand" href="/dashboard">Chrxmee AI</a><nav class="nav"><a href="/dashboard">Servers</a><a href="/auth/logout">Log out</a></nav></header>${content}</main></body></html>`;
+}
+
+function sessionFrom(req, res, secureCookie) {
   const id = cookieValue(req, "chrxmee_session");
   const session = id && sessions.get(id);
   if (!session || session.expiresAt <= Date.now()) {
     if (id) sessions.delete(id);
-    res.clearCookie("chrxmee_session", { httpOnly: true, sameSite: "lax", secure: process.env.NODE_ENV === "production", path: "/" });
+    res.clearCookie("chrxmee_session", { httpOnly: true, sameSite: "lax", secure: secureCookie, path: "/" });
     return null;
   }
   session.expiresAt = Date.now() + SESSION_TTL_MS;
   return session;
 }
 
-function page(title, content) {
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><script src="https://cdn.tailwindcss.com"></script><title>${escapeHtml(title)} · Chrxmee</title></head><body class="min-h-screen bg-slate-950 text-slate-100"><main class="mx-auto max-w-5xl px-6 py-10"><header class="mb-8 flex items-center justify-between"><a class="text-xl font-bold" href="/dashboard">Chrxmee AI</a><nav class="flex gap-4 text-sm"><a class="text-indigo-300" href="/auth/logout">Log out</a></nav></header>${content}</main></body></html>`;
-}
-
 function mountDashboard(app, client, pool) {
   const origin = () => String(process.env.DASHBOARD_BASE_URL || `http://localhost:${process.env.PORT || 3000}`).replace(/\/+$/, "");
   const redirectUri = () => process.env.DASHBOARD_REDIRECT_URI || `${origin()}/auth/callback`;
-  const secureCookie = process.env.NODE_ENV === "production";
+  const secureCookie = process.env.NODE_ENV === "production" || redirectUri().startsWith("https://");
+  const cookieOptions = (maxAge) => ({
+    httpOnly: true,
+    sameSite: "lax",
+    secure: secureCookie,
+    maxAge,
+    path: "/",
+  });
 
-  app.get("/auth/login", (req, res) => {
-    if (!process.env.CLIENT_ID || !process.env.CLIENT_SECRET) return res.status(503).send("Dashboard OAuth is not configured.");
+  app.use((req, res, next) => {
+    res.set("X-Content-Type-Options", "nosniff");
+    res.set("Referrer-Policy", "no-referrer");
+    next();
+  });
+
+  app.get("/auth/login", authLimiter, (req, res) => {
+    if (!process.env.CLIENT_ID || !process.env.CLIENT_SECRET) {
+      return res.status(503).type("text").send("Dashboard OAuth is not configured.");
+    }
     const state = crypto.randomBytes(24).toString("hex");
     saveEntry(oauthStates, state, Date.now() + STATE_TTL_MS);
-    res.cookie("chrxmee_oauth_state", state, {
-      httpOnly: true, sameSite: "lax", secure: secureCookie, maxAge: STATE_TTL_MS, path: "/",
-    });
+    res.cookie("chrxmee_oauth_state", state, cookieOptions(STATE_TTL_MS));
     const params = new URLSearchParams({
       client_id: process.env.CLIENT_ID,
       redirect_uri: redirectUri(),
@@ -70,19 +148,21 @@ function mountDashboard(app, client, pool) {
       scope: "identify guilds",
       state,
     });
-    return res.redirect(`https://discord.com/oauth2/authorize?${params}`);
+    return redirect(res, `https://discord.com/oauth2/authorize?${params}`);
   });
 
-  app.get("/auth/callback", async (req, res) => {
+  app.get("/auth/callback", authLimiter, async (req, res) => {
     const state = String(req.query.state || "");
     const expectedState = cookieValue(req, "chrxmee_oauth_state");
     const expiresAt = oauthStates.get(state);
     oauthStates.delete(state);
     res.clearCookie("chrxmee_oauth_state", { httpOnly: true, sameSite: "lax", secure: secureCookie, path: "/" });
     if (!state || state !== expectedState || !expiresAt || expiresAt <= Date.now()) {
-      return res.status(400).send("Invalid or expired OAuth state.");
+      return res.status(400).type("text").send("Invalid or expired OAuth state.");
     }
-    if (typeof req.query.code !== "string") return res.status(400).send("Discord did not return an authorization code.");
+    if (typeof req.query.code !== "string") {
+      return res.status(400).type("text").send("Discord did not return an authorization code.");
+    }
     try {
       const tokenResponse = await fetch("https://discord.com/api/v10/oauth2/token", {
         method: "POST",
@@ -94,62 +174,80 @@ function mountDashboard(app, client, pool) {
           code: req.query.code,
           redirect_uri: redirectUri(),
         }),
+        signal: AbortSignal.timeout(10000),
       });
       if (!tokenResponse.ok) throw new Error(`OAuth token exchange failed (${tokenResponse.status})`);
       const token = await tokenResponse.json();
-      const userResponse = await fetch("https://discord.com/api/v10/users/@me", {
-        headers: { Authorization: `Bearer ${token.access_token}` },
-      });
-      const guildResponse = await fetch("https://discord.com/api/v10/users/@me/guilds", {
-        headers: { Authorization: `Bearer ${token.access_token}` },
-      });
+      if (!token.access_token) throw new Error("OAuth token response was missing an access token");
+      const authHeaders = { Authorization: `Bearer ${token.access_token}` };
+      const [userResponse, guildResponse] = await Promise.all([
+        fetch("https://discord.com/api/v10/users/@me", { headers: authHeaders, signal: AbortSignal.timeout(10000) }),
+        fetch("https://discord.com/api/v10/users/@me/guilds", { headers: authHeaders, signal: AbortSignal.timeout(10000) }),
+      ]);
       if (!userResponse.ok || !guildResponse.ok) throw new Error("Discord profile request failed.");
       const user = await userResponse.json();
       const guilds = await guildResponse.json();
-      const manageableGuilds = guilds.filter((guild) => (BigInt(guild.permissions) & 0x20n) === 0x20n);
+      const manageableGuilds = (Array.isArray(guilds) ? guilds : [])
+        .filter((guild) => {
+          try {
+            return (BigInt(guild.permissions) & 0x20n) === 0x20n;
+          } catch {
+            return false;
+          }
+        })
+        .map(({ id, name, icon }) => ({ id: String(id), name: String(name || "Server"), icon: icon || null }));
       const sessionId = crypto.randomBytes(32).toString("hex");
       saveEntry(sessions, sessionId, {
         userId: user.id,
         username: user.global_name || user.username,
-        guilds: manageableGuilds.map(({ id, name, icon }) => ({ id, name, icon })),
+        guilds: manageableGuilds,
         expiresAt: Date.now() + SESSION_TTL_MS,
       });
-      res.cookie("chrxmee_session", sessionId, {
-        httpOnly: true, sameSite: "lax", secure: secureCookie, maxAge: SESSION_TTL_MS, path: "/",
-      });
-      return res.redirect("/dashboard");
+      res.cookie("chrxmee_session", sessionId, cookieOptions(SESSION_TTL_MS));
+      return redirect(res, "/dashboard");
     } catch (error) {
       console.error("[dashboard] OAuth callback failed:", error.message);
-      return res.status(502).send("Discord sign-in failed. Please try again.");
+      return res.status(502).type("text").send("Discord sign-in failed. Please try again.");
     }
   });
 
-  app.get("/auth/logout", (req, res) => {
+  app.get("/auth/logout", authLimiter, (req, res) => {
     const id = cookieValue(req, "chrxmee_session");
     if (id) sessions.delete(id);
     res.clearCookie("chrxmee_session", { httpOnly: true, sameSite: "lax", secure: secureCookie, path: "/" });
-    res.redirect("/");
+    return redirect(res, "/");
   });
 
-  app.get("/dashboard", (req, res) => {
-    const session = sessionFrom(req, res);
-    if (!session) return res.send(page("Dashboard", '<h1 class="mb-4 text-3xl font-bold">Server dashboard</h1><p class="mb-6 text-slate-300">Sign in with Discord to manage and view servers where you have Manage Server.</p><a class="rounded bg-indigo-600 px-4 py-2" href="/auth/login">Continue with Discord</a>'));
-    const cards = session.guilds.map((guild) =>
-      `<a class="rounded-xl border border-slate-700 bg-slate-900 p-5 hover:border-indigo-400" href="/dashboard/${encodeURIComponent(guild.id)}/staff"><h2 class="font-semibold">${escapeHtml(guild.name)}</h2><p class="mt-2 text-sm text-slate-400">Open server dashboard</p></a>`
+  app.get("/dashboard", dashboardRequestLimiter, (req, res) => {
+    const session = sessionFrom(req, res, secureCookie);
+    if (!session) {
+      return sendHtml(res, 200, page("Dashboard",
+        '<h1>Server dashboard</h1><p class="muted">Sign in with Discord to view servers where you have Manage Server.</p><p><a class="btn" href="/auth/login">Continue with Discord</a></p>'));
+    }
+    const visibleGuilds = session.guilds.filter((guild) => client.guilds.cache.has(guild.id));
+    const cards = visibleGuilds.map((guild) =>
+      `<a class="card" href="/dashboard/${encodeURIComponent(guild.id)}/staff"><h2>${escapeHtml(guild.name)}</h2><p class="muted">Open server dashboard</p></a>`
     ).join("");
-    return res.send(page("Your servers", `<h1 class="mb-2 text-3xl font-bold">Your servers</h1><p class="mb-6 text-slate-400">Signed in as ${escapeHtml(session.username)}. Servers require Manage Server permission.</p><section class="grid gap-4 sm:grid-cols-2">${cards || '<p class="text-slate-400">No manageable servers found.</p>'}</section>`));
+    return sendHtml(res, 200, page("Your servers",
+      `<h1>Your servers</h1><p class="muted">Signed in as ${escapeHtml(session.username)}. Servers require Manage Server permission.</p><section class="grid">${cards || '<p class="muted">No manageable servers found where the bot is present.</p>'}</section>`));
   });
 
   app.get("/dashboard/:guildId/:section", dashboardRequestLimiter, async (req, res) => {
-    const session = sessionFrom(req, res);
-    if (!session) return res.redirect("/auth/login");
+    const session = sessionFrom(req, res, secureCookie);
+    if (!session) return redirect(res, "/auth/login");
     const { guildId, section } = req.params;
     const guild = session.guilds.find((item) => item.id === guildId);
-    if (!guild || !client.guilds.cache.has(guildId)) return res.status(403).send("This server is not available to your account or the bot.");
-    const links = ["staff", "protection", "logs", "casino"]
-      .map((item) => `<a class="rounded bg-slate-800 px-3 py-2 ${section === item ? "text-indigo-300" : ""}" href="/dashboard/${encodeURIComponent(guildId)}/${item}">${item}</a>`).join("");
+    if (!guild || !client.guilds.cache.has(guildId)) {
+      return sendHtml(res, 403, page("Forbidden", '<h1>Not available</h1><p>This server is not available to your account or the bot.</p>'));
+    }
+    const sections = ["staff", "protection", "logs", "casino"];
+    if (!sections.includes(section)) {
+      return sendHtml(res, 404, page("Not found", '<h1>Unknown dashboard section</h1><p class="muted">Pick a section from the navigation.</p>'));
+    }
+    const links = sections
+      .map((item) => `<a class="pill${section === item ? " active" : ""}" href="/dashboard/${encodeURIComponent(guildId)}/${item}">${item}</a>`)
+      .join("");
     let rows = "";
-    let heading = section;
     try {
       if (section === "staff") {
         const [settings, leaderboard, leaves, checks, infractions, promotions] = await Promise.all([
@@ -164,7 +262,28 @@ function mountDashboard(app, client, pool) {
           pool.query("SELECT user_id, issuer_id, role_id, reason, created_at FROM staff_promotions WHERE guild_id = $1 ORDER BY created_at DESC LIMIT 10", [guildId]),
         ]);
         const config = settings.rows[0] || {};
-        rows = `<p>Staff role: ${config.staff_role_id ? `<@&${escapeHtml(config.staff_role_id)}>` : "Not configured"} · Message points: ${Number(config.points_per_msg ?? 1)} · Moderation points: ${Number(config.points_per_mod ?? 5)} · Cooldown: ${Number(config.staff_cooldown_sec ?? 60)}s</p><h2 class="mt-5 font-semibold">Staff points</h2><div class="mt-2 space-y-2">${leaderboard.rows.map((row) => `<p class="rounded bg-slate-900 p-3"><span class="font-semibold">${escapeHtml(row.points)} points</span> · ${escapeHtml(row.user_id)}</p>`).join("") || "<p>No points awarded yet.</p>"}</div><h2 class="mt-5 font-semibold">Active LOA requests</h2><div class="mt-2 space-y-2">${leaves.rows.map((row) => `<p class="rounded bg-slate-900 p-3"><strong>${escapeHtml(row.status)} ${escapeHtml(row.type)}</strong> · ${escapeHtml(row.user_id)} · ends ${escapeHtml(new Date(row.end_date).toLocaleString())}<br>${escapeHtml(row.reason)}</p>`).join("") || "<p>No active or pending LOA requests.</p>"}<h2 class="mt-5 font-semibold">Activity checks</h2><div class="mt-2 space-y-2">${checks.rows.map((row) => `<p class="rounded bg-slate-900 p-3">#${escapeHtml(row.id)} in ${escapeHtml(row.channel_id)} · ${Number(row.responses)} responses · ends ${escapeHtml(new Date(row.end_time).toLocaleString())}</p>`).join("") || "<p>No active activity checks.</p>"}<h2 class="mt-5 font-semibold">Recent infractions</h2><div class="mt-2 space-y-2">${infractions.rows.map((row) => `<p class="rounded bg-slate-900 p-3">${escapeHtml(row.infraction_type)} · ${escapeHtml(row.user_id)} · Issued by ${escapeHtml(row.issuer_id)} · ${escapeHtml(row.reason)}</p>`).join("") || "<p>No infractions recorded.</p>"}<h2 class="mt-5 font-semibold">Recent promotions</h2><div class="mt-2 space-y-2">${promotions.rows.map((row) => `<p class="rounded bg-slate-900 p-3">${escapeHtml(row.user_id)} received role ${escapeHtml(row.role_id)} · Issued by ${escapeHtml(row.issuer_id)} · ${escapeHtml(row.reason)}</p>`).join("") || "<p>No promotions recorded.</p>"}</div>`;
+        const pointsList = leaderboard.rows.map((row) =>
+          `<p class="item"><strong>${escapeHtml(row.points)} points</strong> · ${escapeHtml(row.user_id)}</p>`
+        ).join("") || "<p class=\"muted\">No points awarded yet.</p>";
+        const leaveList = leaves.rows.map((row) =>
+          `<p class="item"><strong>${escapeHtml(row.status)} ${escapeHtml(row.type)}</strong> · ${escapeHtml(row.user_id)} · ends ${escapeHtml(formatDate(row.end_date))}<br>${escapeHtml(row.reason)}</p>`
+        ).join("") || "<p class=\"muted\">No active or pending leave requests.</p>";
+        const checkList = checks.rows.map((row) =>
+          `<p class="item">#${escapeHtml(row.id)} in ${escapeHtml(row.channel_id)} · ${escapeHtml(row.responses)} responses · ends ${escapeHtml(formatDate(row.end_time))}</p>`
+        ).join("") || "<p class=\"muted\">No active activity checks.</p>";
+        const infractionList = infractions.rows.map((row) =>
+          `<p class="item">${escapeHtml(row.infraction_type)} · ${escapeHtml(row.user_id)} · issued by ${escapeHtml(row.issuer_id)} · ${escapeHtml(row.reason)} <span class="small">${escapeHtml(formatDate(row.created_at))}</span></p>`
+        ).join("") || "<p class=\"muted\">No infractions recorded.</p>";
+        const promotionList = promotions.rows.map((row) =>
+          `<p class="item">${escapeHtml(row.user_id)} received role ${escapeHtml(row.role_id)} · issued by ${escapeHtml(row.issuer_id)} · ${escapeHtml(row.reason)} <span class="small">${escapeHtml(formatDate(row.created_at))}</span></p>`
+        ).join("") || "<p class=\"muted\">No promotions recorded.</p>";
+        rows =
+          `<p>Staff role: ${config.staff_role_id ? `<code>${escapeHtml(config.staff_role_id)}</code>` : "Not configured"} · Message points: ${escapeHtml(Number(config.points_per_msg ?? 1))} · Moderation points: ${escapeHtml(Number(config.points_per_mod ?? 5))} · Cooldown: ${escapeHtml(Number(config.staff_cooldown_sec ?? 60))}s</p>` +
+          `<h2>Staff points</h2>${pointsList}` +
+          `<h2>Active LOA requests</h2>${leaveList}` +
+          `<h2>Activity checks</h2>${checkList}` +
+          `<h2>Recent infractions</h2>${infractionList}` +
+          `<h2>Recent promotions</h2>${promotionList}`;
       } else if (section === "protection") {
         const [settings, history, actions] = await Promise.all([
           pool.query("SELECT ping_protection_enabled, ping_protected_users, ping_protected_roles, ping_ignored_users, ping_ignored_roles, ping_ignored_channels, ping_max_mentions, ping_moderation_rules, ping_moderation_window_hours, ping_history_retention_days, ping_retain_leaver_history, log_channel_id FROM guild_settings WHERE guild_id = $1", [guildId]),
@@ -173,19 +292,34 @@ function mountDashboard(app, client, pool) {
         ]);
         const config = settings.rows[0] || {};
         const rules = Array.isArray(config.ping_moderation_rules) ? config.ping_moderation_rules : [];
-        rows = `<p>Ping protection: <strong>${config.ping_protection_enabled ? "Enabled" : "Disabled"}</strong> · Mention timeout threshold: ${Number(config.ping_max_mentions ?? 5)} · Protected users: ${(config.ping_protected_users || []).length} · Protected roles: ${(config.ping_protected_roles || []).length} · Ignored users/roles/channels: ${(config.ping_ignored_users || []).length}/${(config.ping_ignored_roles || []).length}/${(config.ping_ignored_channels || []).length} · Log channel: ${escapeHtml(config.log_channel_id || "Not configured")}</p><p class="mt-3">Escalation window: ${Number(config.ping_moderation_window_hours ?? 168)} hours · History retention: ${Number(config.ping_history_retention_days ?? 84)} days · Retain leaver history: ${config.ping_retain_leaver_history ? "Yes" : "No"}</p><p class="mt-3">Escalation rules: ${escapeHtml(JSON.stringify(rules)) || "[]"}</p><h2 class="mt-5 font-semibold">Recent protected pings</h2><div class="mt-2 space-y-2">${history.rows.map((item) => `<p class="rounded bg-slate-900 p-3">${escapeHtml(item.actor_id)} pinged ${escapeHtml(item.target_id)} · ${escapeHtml(new Date(item.created_at).toLocaleString())}</p>`).join("") || "<p>No recent ping violations.</p>"}</div><h2 class="mt-5 font-semibold">Recent moderation actions</h2><div class="mt-2 space-y-2">${actions.rows.map((item) => `<p class="rounded bg-slate-900 p-3">${escapeHtml(item.details)} · Actor ${escapeHtml(item.actor_id || "unknown")} · Target ${escapeHtml(item.target_id || "—")} · ${escapeHtml(new Date(item.created_at).toLocaleString())}</p>`).join("") || "<p>No ping-moderation actions.</p>"}</div>`;
+        const historyList = history.rows.map((item) =>
+          `<p class="item">${escapeHtml(item.actor_id)} pinged ${escapeHtml(item.target_id)} · ${escapeHtml(formatDate(item.created_at))}</p>`
+        ).join("") || "<p class=\"muted\">No recent ping violations.</p>";
+        const actionList = actions.rows.map((item) =>
+          `<p class="item">${escapeHtml(item.details)} · actor ${escapeHtml(item.actor_id || "unknown")} · target ${escapeHtml(item.target_id || "—")} · ${escapeHtml(formatDate(item.created_at))}</p>`
+        ).join("") || "<p class=\"muted\">No ping-moderation actions.</p>";
+        rows =
+          `<p>Ping protection: <strong>${config.ping_protection_enabled ? "Enabled" : "Disabled"}</strong> · Mention timeout threshold: ${escapeHtml(Number(config.ping_max_mentions ?? 5))} · Protected users: ${escapeHtml((config.ping_protected_users || []).length)} · Protected roles: ${escapeHtml((config.ping_protected_roles || []).length)} · Ignored users/roles/channels: ${escapeHtml((config.ping_ignored_users || []).length)}/${escapeHtml((config.ping_ignored_roles || []).length)}/${escapeHtml((config.ping_ignored_channels || []).length)} · Log channel: ${escapeHtml(config.log_channel_id || "Not configured")}</p>` +
+          `<p>Escalation window: ${escapeHtml(Number(config.ping_moderation_window_hours ?? 168))} hours · History retention: ${escapeHtml(Number(config.ping_history_retention_days ?? 84))} days · Retain leaver history: ${config.ping_retain_leaver_history ? "Yes" : "No"}</p>` +
+          `<p>Escalation rules: <code>${escapeHtml(JSON.stringify(rules))}</code></p>` +
+          `<h2>Recent protected pings</h2>${historyList}` +
+          `<h2>Recent moderation actions</h2>${actionList}`;
       } else if (section === "logs") {
-        const result = await pool.query("SELECT event_type, actor_id, target_id, channel_id, details, created_at FROM audit_logs WHERE guild_id = $1 ORDER BY created_at DESC, id DESC LIMIT 200", [guildId]);
-        rows = `<div class="space-y-3">${result.rows.map((entry) => `<article class="rounded bg-slate-900 p-4"><h2 class="font-semibold">${escapeHtml(entry.event_type)} · ${escapeHtml(new Date(entry.created_at).toLocaleString())}</h2><p class="mt-1 whitespace-pre-wrap text-slate-300">${escapeHtml(entry.details)}</p><p class="mt-2 text-xs text-slate-500">Actor ${escapeHtml(entry.actor_id || "unknown")} · Target ${escapeHtml(entry.target_id || "—")} · Channel ${escapeHtml(entry.channel_id || "—")}</p></article>`).join("") || "<p>No audit events recorded.</p>"}</div>`;
+        const result = await pool.query(
+          "SELECT event_type, actor_id, target_id, channel_id, details, created_at FROM audit_logs WHERE guild_id = $1 ORDER BY created_at DESC, id DESC LIMIT 200",
+          [guildId]
+        );
+        rows = `<div class="space">${result.rows.map((entry) =>
+          `<article class="item"><h2>${escapeHtml(entry.event_type)} · ${escapeHtml(formatDate(entry.created_at))}</h2><p class="pre">${escapeHtml(entry.details)}</p><p class="small">Actor ${escapeHtml(entry.actor_id || "unknown")} · Target ${escapeHtml(entry.target_id || "—")} · Channel ${escapeHtml(entry.channel_id || "—")}</p></article>`
+        ).join("") || "<p class=\"muted\">No audit events recorded.</p>"}</div>`;
       } else if (section === "casino") {
-        rows = `<p>Coinflip, slots, and blackjack use the bot's existing PostgreSQL economy wallet. Wallet balances are user-wide, not scoped to a single server; casino balances are not exposed here.</p><p class="mt-4 text-slate-400">Commands: <code>/coinflip</code>, <code>/slots</code>, and <code>/blackjack</code>.</p>`;
-      } else {
-        return res.status(404).send("Unknown dashboard section.");
+        rows = '<p>Coinflip, slots, and blackjack use the bot\'s existing PostgreSQL wallet through <code>/gamble</code>. Wallet balances are user-wide, not scoped to one server; balances are not shown here.</p><p class="muted">Games: <code>/gamble balance</code>, <code>/gamble slots</code>, <code>/gamble coinflip</code>, <code>/gamble blackjack</code>. Challenge players with <code>/duel connect-four</code>.</p>';
       }
-      return res.send(page(`${guild.name} · ${heading}`, `<h1 class="mb-2 text-3xl font-bold">${escapeHtml(guild.name)}</h1><nav class="mb-6 flex flex-wrap gap-2">${links}</nav><section class="rounded-xl border border-slate-800 bg-slate-950/60 p-5">${rows}</section>`));
+      return sendHtml(res, 200, page(`${guild.name} · ${section}`,
+        `<h1>${escapeHtml(guild.name)}</h1><nav class="pills">${links}</nav><section class="section">${rows}</section>`));
     } catch (error) {
       console.error("[dashboard] page query failed:", error.message);
-      return res.status(500).send("Dashboard data could not be loaded.");
+      return sendHtml(res, 500, page("Error", `<h1>${escapeHtml(guild.name)}</h1><p class="error">Dashboard data could not be loaded.</p>`));
     }
   });
 }

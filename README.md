@@ -31,17 +31,19 @@ Preferred communication style: Simple, everyday language.
   - `CLIENT_ID` - Discord application client ID
   - `GROQ_API_KEY` - Groq API key
   - `CLIENT_SECRET` - Discord application secret for dashboard OAuth2
-  - `DASHBOARD_BASE_URL` - Public dashboard origin used to build the OAuth callback URL
+  - `DASHBOARD_BASE_URL` - Public HTTPS dashboard origin used to build the OAuth callback URL
   - `DASHBOARD_REDIRECT_URI` - Optional exact OAuth2 callback URL; register it in the Discord application
+  - `TRUST_PROXY` - Optional proxy hop count for Express rate limiting (defaults to `1`; set `false` when exposed directly)
 
 The dashboard callback defaults to `${DASHBOARD_BASE_URL || http://localhost:${PORT || 3000}}/auth/callback`.
-OAuth uses `identify` and `guilds` scopes, and only displays servers where the signed-in user has Manage Server permission. The bot stores dashboard and protection data in the existing PostgreSQL database; the pool is capped at three connections.
+Set `NODE_ENV=production` or an HTTPS `DASHBOARD_BASE_URL` so session cookies use the `Secure` flag. OAuth uses `identify` and `guilds` scopes, and only displays servers where the signed-in user has Manage Server permission. The dashboard is read-only, uses no external scripts, and sends a strict Content Security Policy. The bot stores dashboard and protection data in the existing PostgreSQL database; the pool is capped at three connections.
 
 ### Staff, protection, and casino
-- `/staff` manages staff profiles, shifts, status, infractions, promotions, and reviews; `/staffpoints` configures the staff role, message/moderation point awards, and leaderboard.
-- `/pingprotection` configures protected users/roles, allowlists, and violation thresholds; `/ping-toggle` lets protected members pause protection for 15 minutes.
-- `/coinflip`, `/slots`, and `/blackjack` use the existing `gamble_wallet` PostgreSQL table.
-- The Connect Four challenge command runs entirely in memory and expires after 60 seconds of inactivity.
+- `/staff` manages staff profiles, duty clock in/out, status, infractions, promotions, reviews, points (`leaderboard`, `give`, `reset`, `configure`), activity checks (`start`, `view`, `end`), and leave requests (`request`, `view`, `list`).
+- `/pingprotection` manages protected users/roles, allowlists, thresholds, escalation rules, retention, history panels, and `toggle` to pause protection for yourself for 15 minutes.
+- `/gamble` handles coinflip, slots, blackjack, and the other casino games using the existing `gamble_wallet` PostgreSQL table.
+- `/duel connect-four` runs a button-based Connect Four game in memory and expires after 60 seconds of inactivity.
+- Global commands are kept at or below Discord's 100-command cap; `deploy-commands.js` refuses to run if the limit is exceeded.
 
 ## External Dependencies
 

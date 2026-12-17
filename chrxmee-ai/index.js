@@ -45,17 +45,30 @@ async function rotateAvatar(client) {
 // ==================== KEEP-ALIVE + DASHBOARD SERVER ====================
 const express = require("express");
 const app = express();
-app.use((req, res, next) => {
+app.disable("x-powered-by");
+const trustProxyEnv = String(process.env.TRUST_PROXY ?? "1").trim();
+if (trustProxyEnv.toLowerCase() === "false" || trustProxyEnv === "0") {
+  app.set("trust proxy", false);
+} else if (trustProxyEnv.toLowerCase() === "true") {
+  app.set("trust proxy", 1);
+} else if (/^\d+$/.test(trustProxyEnv)) {
+  app.set("trust proxy", Number(trustProxyEnv));
+} else if (trustProxyEnv) {
+  app.set("trust proxy", trustProxyEnv);
+} else {
+  app.set("trust proxy", 1);
+}
+const publicApiHeaders = (req, res, next) => {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET");
   next();
-});
-app.get("/stats", (req, res) => res.json({
+};
+app.get("/stats", publicApiHeaders, (req, res) => res.json({
   servers: client.guilds?.cache?.size || 0,
   uptime: process.uptime(),
   commands: client.commands?.size || 0,
 }));
-app.get("/guilds", async (req, res) => {
+app.get("/guilds", publicApiHeaders, async (req, res) => {
   let guilds = [];
   for (let attempt = 0; attempt < 20 && guilds.length === 0; attempt += 1) {
     guilds = client.guilds?.cache?.map((guild) => ({
@@ -68,7 +81,7 @@ app.get("/guilds", async (req, res) => {
   }
   res.json(guilds);
 });
-app.get("/commands", (req, res) => res.json(client.commands?.map((command) => ({
+app.get("/commands", publicApiHeaders, (req, res) => res.json(client.commands?.map((command) => ({
   name: command.data.name,
   description: command.data.description,
   options: command.data.options || [],
@@ -92,6 +105,7 @@ const client = new Client({
     GatewayIntentBits.Guilds,
     GatewayIntentBits.GuildMessages,
     GatewayIntentBits.GuildModeration,
+    GatewayIntentBits.AutoModerationExecution,
     GatewayIntentBits.DirectMessages,
     GatewayIntentBits.GuildMembers,
     GatewayIntentBits.MessageContent,

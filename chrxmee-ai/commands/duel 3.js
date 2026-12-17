@@ -377,6 +377,11 @@ module.exports = {
         .addUserOption(opt => opt.setName('opponent').setDescription('Who to challenge').setRequired(true))
         .addIntegerOption(opt => opt.setName('bet').setDescription('Gold to bet (dungeon gold)').setRequired(true).setMinValue(1))
     )
+    .addSubcommand(sub =>
+      sub.setName('connect-four')
+        .setDescription('Challenge someone to Connect Four')
+        .addUserOption(opt => opt.setName('user').setDescription('Your opponent').setRequired(true))
+    )
     .addSubcommand(sub => sub.setName('stats').setDescription('View your duel stats'))
     .addSubcommand(sub => sub.setName('leaderboard').setDescription('View the duel leaderboard'))
     .addSubcommand(sub => sub.setName('shop').setDescription('Buy duel armor and swords with duel tokens'))
@@ -428,6 +433,13 @@ module.exports = {
     ),
 
   async execute(interaction, client) {
+    const sub = interaction.options.getSubcommand();
+    if (sub === 'connect-four') {
+      if (!interaction.guildId) {
+        return interaction.reply({ content: 'This command only works in a server.', flags: 64 }).catch(() => {});
+      }
+      return require('../cogs/games/connectFour').run(interaction);
+    }
     try {
       await interaction.deferReply({ ephemeral: false });
     } catch (err) {
@@ -444,8 +456,6 @@ module.exports = {
     data = migrateDuelData(data);
     data = applyInterest(data);
     client.memory.set(key, data);
-
-    const sub = interaction.options.getSubcommand();
 
     // ── RESET ──────────────────────────────────────────────
     if (sub === 'reset') {
