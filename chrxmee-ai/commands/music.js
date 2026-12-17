@@ -10,6 +10,7 @@ const {
   ButtonStyle,
   ChannelType,
 } = require("discord.js");
+const musicFilters = require("../utils/musicFilters");
 
 const queues = new Map();        // guildId -> track[]
 const history = new Map();       // guildId -> previous tracks
@@ -25,6 +26,7 @@ const pendingFallbacks = new Map(); // guildId -> Promise<boolean>
 const advanceLog = new Map();    // guildId -> { encoded, at }
 const lastVoiceClose = new Map(); // guildId -> { code, reason, at }
 const voiceNotice = new Map();    // guildId -> { code, at }
+const activeFilters = new Map();  // guildId -> filter label
 const liveJoins = new Set();      // guildIds with a join being checked
 const leaving = new Set();        // guildIds leaving voice on purpose
 const nodeInfoCache = new WeakMap(); // node -> { info, caps, at }
@@ -35,6 +37,7 @@ let botClient = null;
 const COLOR = 0x7c7ce0;
 const HISTORY_LIMIT = 50;
 const REPEAT_MODES = ["off", "track", "queue"];
+const MAX_PLAYLIST_ITEMS = 100;
 
 // custom emojis
 const E = {
@@ -641,6 +644,517 @@ function playerError(err) {
   return `the music server answered ${status || "an error"} for that player update.`;
 }
 
+// ── PLAYLISTS, VIBE MIXES AND CUSTOM FILTERS ──
+// Shared helpers used by /playlist, /vibe and /filters.
+
+function drmText(text) {
+  return /soundcloud_drm|drm[- ]?protected|widevine|fairplay|cbc-encrypted-hls|ctr-encrypted-hls|no playable stream found for track|no transcodings found for track|encrypted hls/i.test(
+    String(text || "")
+  );
+}
+
+function drmErrorText(block) {
+  const flat = textOf(block);
+  const soundy = findSoundy(flat);
+  if (soundy && /drm|encrypt/i.test(soundy.why)) return soundy.why;
+  if (drmText(flat)) return SOUNDY_ERRORS.SOUNDCLOUD_DRM;
+  return "";
+}
+
+// Returns "DRM-protected", "not playable" or "" for a Lavalink track.
+function trackBlockReason(track) {
+  if (!track || typeof track !== "object") return "";
+  const info = track.info && typeof track.info === "object" ? track.info : {};
+  const flags = [
+    info.isDrm, info.isDRM, info.drm, info.hasDrm, info.encrypted, info.isEncrypted,
+    info.protected, info.isProtected, track.isDrm, track.drm, track.encrypted,
+  ];
+  if (flags.some((v) => v === true || v === 1 || String(v).toLowerCase() === "true")) {
+    return "DRM-protected";
+  }
+  const seen = new Set();
+  const scan = (value, depth = 0) => {
+    if (!value || typeof value !== "object" || depth > 3 || seen.has(value)) return false;
+    seen.add(value);
+    for (const [key, val] of Object.entries(value)) {
+      if (/(drm|encrypted|widevine|fairplay)/i.test(key) && (val === true || val === 1 || String(val).toLowerCase() === "true")) {
+        return true;
+      }
+      if (val && typeof val === "object" && scan(val, depth + 1)) return true;
+    }
+    return false;
+  };
+  if (scan(track.pluginInfo) || scan(info)) return "DRM-protected";
+  if (info.isPlayable === false || track.isPlayable === false) return "not playable";
+  return "";
+}
+
+function blockedTitle(blocked, max = 3) {
+  const list = (blocked || []).slice(0, max).map((b) => `**${safe(b.title || "unknown", 50)}**`);
+  return list.length ? list.join(", ") + (blocked.length > max ? ` and ${blocked.length - max} more` : "") : "";
+}
+
+function normalizePlaylistItem(track, kind = "song") {
+  const info = track?.info && typeof track.info === "object" ? track.info : {};
+  return {
+    title: String(info.title || "unknown").slice(0, 200),
+    author: String(info.author || "").slice(0, 200),
+    uri: String(info.uri || "").slice(0, 2048),
+    identifier: String(info.identifier || "").slice(0, 500),
+    sourceName: String(info.sourceName || "").slice(0, 40),
+    length: Number(info.length) > 0 ? Number(info.length) : 0,
+    isStream: Boolean(info.isStream),
+    isSeekable: info.isSeekable !== false,
+    artworkUrl: String(info.artworkUrl || "").slice(0, 2048),
+    encoded: String(track?.encoded || ""),
+    kind,
+    addedAt: Date.now(),
+  };
+}
+
+function queueTrackFromItem(item, playlistRef = null) {
+  const track = {
+    encoded: String(item.encoded || ""),
+    info: {
+      title: item.title || "unknown",
+      author: item.author || "",
+      uri: item.uri || null,
+      identifier: item.identifier || "",
+      sourceName: item.sourceName || "unknown",
+      length: Number(item.length) || 0,
+      isStream: Boolean(item.isStream),
+      isSeekable: item.isSeekable !== false,
+      artworkUrl: item.artworkUrl || null,
+    },
+  };
+  const words = `${item.title || ""} ${item.author || ""}`.trim();
+  track.__music = { words, tried: ["scsearch"] };
+  if (playlistRef) track.__music.playlist = { ...playlistRef };
+  return track;
+}
+
+async function mapLimit(items, limit, worker) {
+  const list = [...items];
+  let next = 0;
+  const count = Math.max(1, Math.min(limit, list.length));
+  const runners = Array.from({ length: count }, async () => {
+    while (next < list.length) {
+      const index = next++;
+      await worker(list[index], index);
+    }
+  });
+  await Promise.all(runners);
+}
+
+async function resolveTracksWithNode(node, caps, rawQuery, opts = {}) {
+  const { allowPlaylist = false, limit = 1, provider = null } = opts;
+  const prepared = prepareQuery(rawQuery, provider, caps);
+  if (prepared.error) {
+    return { ok: false, error: prepared.error.replace(E.error, "").trim(), drm: false };
+  }
+  let resolved;
+  try {
+    resolved = await resolveWithFallback(node, prepared.identifier, rawQuery, caps);
+  } catch (err) {
+    return { ok: false, error: resolveError(err), drm: false };
+  }
+  const result = resolved.result;
+  const type = String(result?.loadType || "").toLowerCase();
+  if (!result || type === "empty") {
+    return {
+      ok: false,
+      drm: false,
+      error: `no results found for **${safe(rawQuery, 80)}**. try another spelling, or pick a provider.`,
+    };
+  }
+  if (type === "error") {
+    const why = drmErrorText(result.data);
+    if (why) {
+      return {
+        ok: false,
+        drm: true,
+        error: `DRM-protected tracks cannot be added to playlists. ${why}`,
+      };
+    }
+    return {
+      ok: false,
+      drm: false,
+      error: loadError(result.data, resolved.identifier, caps).replace(E.error, "").trim(),
+    };
+  }
+
+  const isSearch = isSearchIdentifier(resolved.identifier);
+  const isRealPlaylist = type === "playlist" && !isSearch;
+  if (isRealPlaylist && !allowPlaylist) {
+    return {
+      ok: false,
+      drm: false,
+      error: "that link is an album or playlist. use kind **Album** to add all its songs.",
+    };
+  }
+
+  let candidates = [];
+  let albumName = "";
+  if (type === "track") {
+    candidates = result.data ? [result.data] : [];
+  } else if (type === "search") {
+    candidates = Array.isArray(result.data) ? result.data : [];
+  } else if (type === "playlist") {
+    candidates = Array.isArray(result.data?.tracks) ? result.data.tracks : [];
+    albumName = String(result.data?.info?.name || "").trim();
+  }
+
+  const blocked = [];
+  const playable = [];
+  for (const track of candidates) {
+    if (!track || !track.encoded) continue;
+    const reason = trackBlockReason(track);
+    if (reason) {
+      blocked.push({ title: track.info?.title || "unknown", reason });
+      continue;
+    }
+    playable.push(track);
+  }
+  const drmSkipped = blocked.filter((b) => b.reason === "DRM-protected").length;
+  const cap = Math.max(1, Math.min(MAX_PLAYLIST_ITEMS, Number(limit) || 1));
+  if (!playable.length) {
+    if (drmSkipped) {
+      const names = blockedTitle(blocked);
+      return {
+        ok: false,
+        drm: true,
+        blocked,
+        drmSkipped,
+        error: `DRM-protected tracks cannot be added to playlists${names ? `: ${names}` : ""}. try another upload or service.`,
+      };
+    }
+    if (blocked.length) {
+      const names = blockedTitle(blocked);
+      return { ok: false, drm: false, blocked, error: `tracks that are not playable cannot be added to playlists${names ? `: ${names}` : ""}.` };
+    }
+    return { ok: false, drm: false, error: "could not load that track. the search returned no playable results." };
+  }
+
+  const words = queryWords(rawQuery) || (isLinkQuery(String(rawQuery || "")) ? "" : String(rawQuery || "").trim());
+  const prefix = isSearch ? String(resolved.identifier).slice(0, String(resolved.identifier).indexOf(":")).toLowerCase() : "";
+  if (words) {
+    for (const track of playable) {
+      if (!track.__music) track.__music = { words, tried: prefix ? [prefix] : [] };
+    }
+  }
+
+  return {
+    ok: true,
+    tracks: playable.slice(0, cap),
+    totalPlayable: playable.length,
+    truncated: playable.length > cap,
+    isPlaylist: isRealPlaylist,
+    albumName,
+    drmSkipped,
+    blocked,
+  };
+}
+
+async function resolveSearchTracks(client, query, opts = {}) {
+  const node = getNode(client);
+  if (!node) {
+    return { ok: false, error: "the music server is not connected yet. try again in a moment." };
+  }
+  const caps = await getNodeCaps(node);
+  return resolveTracksWithNode(node, caps, query, opts);
+}
+
+function fetchJson(url, timeoutMs = 8000) {
+  const fetchFn = typeof globalThis.fetch === "function" ? globalThis.fetch : require("node-fetch");
+  return new Promise((resolvePromise, reject) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    if (typeof timer.unref === "function") timer.unref();
+    Promise.resolve()
+      .then(() => fetchFn(url, { signal: controller.signal, headers: { "user-agent": "ChrxmeeMusic/1.0" } }))
+      .then(async (res) => {
+        if (!res || !res.ok) throw new Error(`http ${res?.status || "error"}`);
+        return res.json();
+      })
+      .then((data) => {
+        clearTimeout(timer);
+        resolvePromise(data);
+      })
+      .catch((err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+  });
+}
+
+function normAlbumText(value) {
+  return String(value || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+}
+
+// Album names come from the public iTunes catalog. Only names and track order
+// are used; every song is then resolved on this server's Lavalink node.
+async function lookupAlbumByName(name) {
+  const term = String(name || "").trim();
+  if (!term) return null;
+  const search = await fetchJson(
+    `https://itunes.apple.com/search?term=${encodeURIComponent(term)}&entity=album&limit=5`
+  );
+  const albums = (Array.isArray(search?.results) ? search.results : []).filter(
+    (a) => a && a.collectionId && (!a.wrapperType || a.wrapperType === "collection")
+  );
+  if (!albums.length) return null;
+  const wanted = normAlbumText(term);
+  const album =
+    albums.find((a) => normAlbumText(a.collectionName) === wanted) ||
+    albums.find((a) => normAlbumText(a.collectionName).includes(wanted) || wanted.includes(normAlbumText(a.collectionName))) ||
+    albums[0];
+  const lookup = await fetchJson(
+    `https://itunes.apple.com/lookup?id=${encodeURIComponent(album.collectionId)}&entity=song&limit=200`
+  );
+  const rows = Array.isArray(lookup?.results) ? lookup.results : [];
+  const tracks = rows
+    .filter((r) => r && r.wrapperType === "track" && (r.kind === undefined || r.kind === "song") && r.trackName)
+    .sort((a, b) => (Number(a.discNumber) || 1) - (Number(b.discNumber) || 1) || (Number(a.trackNumber) || 0) - (Number(b.trackNumber) || 0));
+  return {
+    albumName: String(album.collectionName || term),
+    artist: String(album.artistName || tracks[0]?.artistName || ""),
+    tracks,
+  };
+}
+
+async function resolveAlbumByName(client, node, caps, name) {
+  let album = null;
+  try {
+    album = await lookupAlbumByName(name);
+  } catch (err) {
+    console.warn("[music] album name lookup failed:", err?.message || err);
+  }
+  if (!album || !album.tracks.length) {
+    return {
+      ok: false,
+      drm: false,
+      error: `could not find an album named **${safe(name, 80)}**. include the artist, paste an album link, or add songs one by one.`,
+    };
+  }
+
+  const songs = album.tracks.slice(0, MAX_PLAYLIST_ITEMS);
+  const results = new Array(songs.length).fill(null);
+  const blocked = [];
+  let firstError = "";
+  await mapLimit(songs.map((song, index) => ({ song, index })), 4, async ({ song, index }) => {
+    const query = `${song.trackName || ""} ${song.artistName || album.artist || ""}`.trim();
+    const res = await resolveTracksWithNode(node, caps, query, { limit: 1, allowPlaylist: false, provider: null });
+    if (res.ok && res.tracks[0]) {
+      results[index] = res.tracks[0];
+      if (Array.isArray(res.blocked)) blocked.push(...res.blocked);
+    } else if (res.drm) {
+      blocked.push({ title: song.trackName || "unknown", reason: "DRM-protected" });
+    } else if (!firstError && res.error) {
+      firstError = res.error;
+    }
+  });
+
+  const tracks = results.filter(Boolean).slice(0, MAX_PLAYLIST_ITEMS);
+  const drmSkipped = blocked.filter((b) => b.reason === "DRM-protected").length;
+  const missing = songs.length - tracks.length - drmSkipped;
+  if (!tracks.length) {
+    if (drmSkipped) {
+      return {
+        ok: false,
+        drm: true,
+        albumName: album.albumName,
+        blocked,
+        drmSkipped,
+        error: `every song found for **${safe(album.albumName, 80)}** is DRM-protected, so the album cannot go in a playlist.`,
+      };
+    }
+    return {
+      ok: false,
+      drm: false,
+      error: `could not find playable songs for album **${safe(album.albumName, 80)}** on this music server${firstError ? ` (${firstError.slice(0, 100)})` : ""}. try an album link or add songs one by one.`,
+    };
+  }
+  return {
+    ok: true,
+    albumName: album.albumName,
+    artist: album.artist,
+    tracks,
+    missing,
+    drmSkipped,
+    blocked,
+    truncated: album.tracks.length > MAX_PLAYLIST_ITEMS,
+  };
+}
+
+// High-level resolver for /playlist add: kind = "song" | "album".
+async function resolvePlaylistItems(client, kind, rawQuery) {
+  const query = String(rawQuery || "").trim();
+  if (!query) return { ok: false, error: "give me a song or album name or link." };
+  const node = getNode(client);
+  if (!node) return { ok: false, error: "the music server is not connected yet. try again in a moment." };
+  const caps = await getNodeCaps(node);
+
+  if (kind !== "album") {
+    const res = await resolveTracksWithNode(node, caps, query, { limit: 1, allowPlaylist: false });
+    if (!res.ok) return res;
+    return {
+      ok: true,
+      items: [normalizePlaylistItem(res.tracks[0], "song")],
+      albumName: "",
+      drmSkipped: 0,
+      blocked: [],
+    };
+  }
+
+  if (isLinkQuery(query)) {
+    const res = await resolveTracksWithNode(node, caps, query, { limit: MAX_PLAYLIST_ITEMS, allowPlaylist: true });
+    if (!res.ok) return res;
+    if (!res.isPlaylist) {
+      return {
+        ok: false,
+        drm: false,
+        error: "that link is a single song. use kind **Song** for it, or paste an album or playlist link.",
+      };
+    }
+    const tracks = res.tracks.slice(0, MAX_PLAYLIST_ITEMS);
+    return {
+      ok: true,
+      items: tracks.map((t) => normalizePlaylistItem(t, "album")),
+      albumName: res.albumName || "",
+      drmSkipped: res.drmSkipped || 0,
+      blocked: res.blocked || [],
+      truncated: Boolean(res.truncated || res.totalPlayable > MAX_PLAYLIST_ITEMS),
+    };
+  }
+
+  const album = await resolveAlbumByName(client, node, caps, query);
+  if (!album.ok) return album;
+  return {
+    ok: true,
+    items: album.tracks.map((t) => normalizePlaylistItem(t, "album")),
+    albumName: album.albumName || query,
+    drmSkipped: album.drmSkipped || 0,
+    blocked: album.blocked || [],
+    missing: album.missing || 0,
+    truncated: Boolean(album.truncated),
+  };
+}
+
+// Adds pre-resolved tracks to the guild queue, joining voice if needed.
+async function enqueueTracksForInteraction(interaction, tracks, opts = {}) {
+  const client = interaction.client;
+  botClient = client;
+  const guild = interaction.guild;
+  const guildId = guild?.id || interaction.guildId;
+  if (!guildId || !guild) return { ok: false, message: `${E.error} music only works in a server.` };
+  if (!client.shoukaku) return { ok: false, message: `${E.error} Lavalink is not initialized.` };
+  const vc = opts.voiceChannel || interaction.member?.voice?.channel;
+  if (!vc) return { ok: false, message: `${E.error} you must be in a voice channel.` };
+  const node = getNode(client);
+  if (!node) return { ok: false, message: `${E.error} the music server is not connected yet. try again in a moment.` };
+
+  const list = (Array.isArray(tracks) ? tracks : []).filter((t) => t && t.encoded);
+  if (!list.length) return { ok: false, message: `${E.error} there are no playable songs to queue.` };
+
+  let player = await reconcilePlayer(client, guild, guildId);
+  const queue = queues.get(guildId) || [];
+  if (opts.textChannel && typeof opts.textChannel.send === "function") {
+    textChannels.set(guildId, opts.textChannel);
+  } else if (interaction.channel && typeof interaction.channel.send === "function") {
+    textChannels.set(guildId, interaction.channel);
+  }
+
+  if (!player) {
+    const joined = await joinVoice(client, guild, guildId, vc, guild.shardId);
+    if (!joined.ok) return { ok: false, message: joined.message };
+    player = joined.player;
+  }
+
+  const wasEmpty = queue.length === 0;
+  queue.push(...list);
+  queues.set(guildId, queue);
+  if (wasEmpty) {
+    try {
+      await playNext(player, guildId);
+    } catch (err) {
+      console.error("[music] starting queued tracks failed:", err?.message || err);
+    }
+  }
+  refreshStoredPanel(client, guildId).catch(() => {});
+  return { ok: true, added: list.length, started: wasEmpty, queueLength: queue.length };
+}
+
+function snapshotQueueForPlaylist(guildId) {
+  const queue = queues.get(guildId) || [];
+  const items = [];
+  let skippedDrm = 0;
+  for (const track of queue) {
+    if (!track || !track.encoded) continue;
+    const reason = trackBlockReason(track);
+    if (reason) {
+      if (reason === "DRM-protected") skippedDrm++;
+      continue;
+    }
+    items.push(normalizePlaylistItem(track, "song"));
+    if (items.length >= MAX_PLAYLIST_ITEMS) break;
+  }
+  return { items, total: queue.length, skippedDrm };
+}
+
+async function applyFilterForInteraction(interaction, filter) {
+  const client = interaction.client;
+  botClient = client;
+  const guildId = interaction.guildId;
+  if (!guildId || !interaction.guild) return { ok: false, message: `${E.error} filters only work in a server.` };
+  if (!client.shoukaku) return { ok: false, message: `${E.error} Lavalink is not initialized.` };
+  const settings = await loadSettings(client, guildId);
+  if (!canControl(interaction.member, settings)) {
+    return { ok: false, message: controlDeniedText(settings) };
+  }
+  const player = await reconcilePlayer(client, interaction.guild, guildId);
+  if (!player) return { ok: false, message: `${E.error} i'm not in a voice channel. play a song first.` };
+
+  try {
+    if (filter.reset) {
+      await player.clearFilters().catch(() => player.setFilters({}));
+      activeFilters.delete(String(guildId));
+    } else {
+      await player.setFilters(filter.filters);
+      activeFilters.set(String(guildId), filter.label || filter.key || "custom");
+    }
+  } catch (err) {
+    return { ok: false, message: `${E.error} could not apply that filter: ${playerError(err)}` };
+  }
+  refreshStoredPanel(client, guildId).catch(() => {});
+  return {
+    ok: true,
+    label: filter.label || filter.key,
+    reset: Boolean(filter.reset),
+    description: filter.description || "",
+  };
+}
+
+function notePlaylistDrm(client, guildId, entry, why) {
+  const ref = entry?.__music?.playlist;
+  if (!ref || !client) return;
+  try {
+    const playlistCmd = require("./playlist");
+    if (typeof playlistCmd.removeDrmTrackFromPlaylist !== "function") return;
+    Promise.resolve(playlistCmd.removeDrmTrackFromPlaylist(client, ref, entry))
+      .then((removed) => {
+        if (removed) {
+          send(
+            textChannels.get(String(guildId)),
+            `${E.warn} removed **${safe(entry.info?.title || "that track", 60)}** from playlist **${safe(ref.name || "playlist", 50)}** because it is DRM-protected.`
+          );
+        }
+      })
+      .catch((err) => console.warn("[music] playlist DRM cleanup failed:", err?.message || err));
+  } catch (err) {
+    console.warn("[music] playlist DRM cleanup unavailable:", err?.message || err);
+  }
+}
+
 // ── SETTINGS & DJ MODE ──
 function defaultMusicSettings() {
   return {
@@ -803,10 +1317,12 @@ function buildQueueEmbed(guildId) {
     return `${label} ${trackLink(t.info)}${author}`;
   }).join("\n");
   const more = queue.length > 10 ? `\n…and **${queue.length - 10}** more` : "";
+  const activeFilter = activeFilters.get(String(guildId));
   return embed
     .setDescription(list + more)
     .addFields(
       { name: "Repeat", value: repeatText(mode), inline: true },
+      { name: "Filter", value: activeFilter ? `${E.filter} ${safe(activeFilter, 40)}` : `${E.off} off`, inline: true },
       { name: "Volume", value: `${E.voice} ${vol}%`, inline: true },
       { name: "DJ mode", value: settingsCache.get(guildId)?.dj_enabled ? `${E.dj} on` : `${E.off} off`, inline: true }
     )
@@ -836,16 +1352,19 @@ function buildPanelEmbed(client, guildId, heading) {
     .setTitle(heading || `${E.dj} DJ Control Panel`)
     .setFooter({ text: `${E.ai} Chrxmaticc AI · DJ mode: ${settings.dj_enabled ? "on" : "off"}` });
   if (!current?.info) {
+    const activeFilter = activeFilters.get(String(guildId));
     return embed
       .setDescription(`${E.voice} nothing is playing right now.\nuse \`/music play\` to add a song.`)
       .addFields(
         { name: "Repeat", value: repeatText(mode), inline: true },
+        { name: "Filter", value: activeFilter ? `${E.filter} ${safe(activeFilter, 40)}` : `${E.off} off`, inline: true },
         { name: "Volume", value: `${E.voice} ${vol}%`, inline: true }
       );
   }
   const paused = Boolean(player?.paused);
   const length = current.info.length ? formatTime(current.info.length) : "unknown";
   const upcoming = queue.length - 1;
+  const activeFilter = activeFilters.get(String(guildId));
   return embed
     .setDescription(`${E.voice} ${trackLink(current.info)}\nby **${safe(current.info.author || "unknown", 60)}**`)
     .addFields(
@@ -853,6 +1372,7 @@ function buildPanelEmbed(client, guildId, heading) {
       { name: "Length", value: `${E.timer} ${length}`, inline: true },
       { name: "Volume", value: `${E.voice} ${vol}%`, inline: true },
       { name: "Repeat", value: repeatText(mode), inline: true },
+      { name: "Filter", value: activeFilter ? `${E.filter} ${safe(activeFilter, 40)}` : `${E.off} off`, inline: true },
       { name: "Up next", value: `${E.queue} ${upcoming} song${upcoming === 1 ? "" : "s"}`, inline: true }
     );
 }
@@ -1025,6 +1545,7 @@ async function stopAndLeave(client, guildId, refreshPanel = true) {
   history.delete(guildId);
   repeatModes.delete(guildId);
   volumes.delete(guildId);
+  activeFilters.delete(String(guildId));
   advanceLog.delete(guildId);
   failureNoted.delete(guildId);
   pendingFallbacks.delete(guildId);
@@ -1308,8 +1829,20 @@ async function tryFallbackSources(player, guildId, entry, words, tried, candidat
       if (!next) continue;
       const queue = queues.get(guildId);
       if (!queue || queue[0] !== entry) return false;
-      next.__music = { words, tried: [...tried, candidate.prefix] };
+      next.__music = { ...(entry.__music || {}), words, tried: [...tried, candidate.prefix] };
       queue[0] = next;
+      if (entry.__music?.playlist) {
+        // Keep the saved playlist on the playable copy, never on the broken one.
+        try {
+          const playlistCmd = require("./playlist");
+          if (typeof playlistCmd.replacePlaylistItem === "function") {
+            const replacement = normalizePlaylistItem(next, "song");
+            playlistCmd.replacePlaylistItem(clientOfPlayer(player) || botClient, entry.__music.playlist, entry, replacement);
+          }
+        } catch (err) {
+          console.warn("[music] playlist fallback update failed:", err?.message || err);
+        }
+      }
       failureNoted.delete(guildId);
       console.log(`[music] switching to ${candidate.source} for "${words}" after an unplayable track`);
       await playNext(player, guildId);
@@ -1623,6 +2156,8 @@ function hookPlayer(player, guildId) {
     const why = trackError(exception, info, caps);
     failureNoted.set(guildId, { encoded, at: Date.now() });
 
+    const drmFailure = drmErrorText(exception);
+    const client = clientOfPlayer(player) || botClient;
     const meta = entry.__music;
     const candidates = meta && isRetryableTrackError(exception) ? fallbackCandidates(caps, meta.tried) : [];
     if (candidates.length) {
@@ -1635,6 +2170,7 @@ function hookPlayer(player, guildId) {
       pending.then((handled) => {
         if (pendingFallbacks.get(guildId) === pending) pendingFallbacks.delete(guildId);
         if (!handled) {
+          if (drmFailure) notePlaylistDrm(client, guildId, entry, drmFailure);
           const q = queues.get(guildId);
           if (q && q[0] === entry) scheduleFallbackAdvance(player, guildId, entry, encoded);
         }
@@ -1643,6 +2179,7 @@ function hookPlayer(player, guildId) {
     }
 
     send(textChannels.get(guildId), `${E.error} ${why}`);
+    if (drmFailure) notePlaylistDrm(client, guildId, entry, drmFailure);
     // The node normally sends TrackEndEvent(loadFailed) right after this. If it
     // does not, move on so the queue cannot stall.
     scheduleFallbackAdvance(player, guildId, entry, encoded);
@@ -1745,18 +2282,8 @@ module.exports = {
         .addIntegerOption((o) => o.setName("percent").setDescription("1-100").setRequired(true).setMinValue(1).setMaxValue(100))
     )
     .addSubcommand((s) =>
-      s.setName("filter").setDescription("apply an audio filter")
-        .addStringOption((o) => o.setName("type").setDescription("the filter to apply").setRequired(true)
-          .addChoices(
-            { name: "Bassboost", value: "bassboost" },
-            { name: "Nightcore", value: "nightcore" },
-            { name: "Vaporwave", value: "vaporwave" },
-            { name: "8D Audio", value: "8d" },
-            { name: "Karaoke", value: "karaoke" },
-            { name: "Tremolo", value: "tremolo" },
-            { name: "Vibrato", value: "vibrato" },
-            { name: "Reset", value: "reset" }
-          ))
+      s.setName("filter").setDescription("apply an audio filter or a saved custom filter")
+        .addStringOption((o) => o.setName("type").setDescription("built-in or custom filter (start typing)").setRequired(true).setAutocomplete(true))
     )
     .addSubcommand((s) =>
       s.setName("player-set").setDescription("set the start marker (jump to time)")
@@ -1816,6 +2343,24 @@ module.exports = {
   },
   handleButton,
   handleVoiceLeave,
+
+  async autocomplete(interaction) {
+    const focused = interaction.options.getFocused(true);
+    if (focused.name !== "type") return interaction.respond([]).catch(() => {});
+    const choices = musicFilters.filterChoices(interaction.client, interaction.user.id, focused.value || "");
+    return interaction.respond(choices).catch(() => {});
+  },
+
+  // Shared music helpers used by /playlist, /vibe and /filters.
+  MAX_PLAYLIST_ITEMS,
+  resolveSearchTracks,
+  resolvePlaylistItems,
+  enqueueTracksForInteraction,
+  queueTrackFromItem,
+  snapshotQueueForPlaylist,
+  applyFilterForInteraction,
+  trackBlockReason,
+  drmErrorText,
 };
 
 async function run(interaction) {
@@ -2139,40 +2684,21 @@ async function run(interaction) {
   // ── FILTERS ──
   if (sub === "filter") {
     const filterType = interaction.options.getString("type");
-
-    if (filterType === "reset") {
-      await player.clearFilters().catch(() => player.setFilters({}));
-      return interaction.editReply({ embeds: [new EmbedBuilder().setColor(COLOR).setDescription(`${E.filter} Applied: **All Filters Removed**`)] });
+    const filter = musicFilters.resolveFilter(client, interaction.user.id, filterType);
+    if (!filter) {
+      return interaction.editReply({
+        embeds: [errorNotice(`${E.error} unknown filter **${safe(filterType, 40)}**. use a built-in filter or one of your custom filters.`)],
+      });
     }
-
-    let filters = {};
-    let filterName = "";
-    if (filterType === "bassboost") {
-      filters = { equalizer: [{ band: 0, gain: 0.25 }, { band: 1, gain: 0.2 }, { band: 2, gain: 0.15 }] };
-      filterName = "**Bassboost**";
-    } else if (filterType === "nightcore") {
-      filters = { timescale: { speed: 1.2, pitch: 1.2, rate: 1.0 } };
-      filterName = "**Nightcore**";
-    } else if (filterType === "vaporwave") {
-      filters = { timescale: { speed: 0.8, pitch: 0.8, rate: 1.0 } };
-      filterName = "**Vaporwave**";
-    } else if (filterType === "8d") {
-      filters = { rotation: { rotationHz: 0.2 } };
-      filterName = "**8D Audio**";
-    } else if (filterType === "karaoke") {
-      filters = { karaoke: { level: 1.0, monoLevel: 1.0, filterBand: 220.0, filterWidth: 100.0 } };
-      filterName = "**Karaoke**";
-    } else if (filterType === "tremolo") {
-      filters = { tremolo: { frequency: 4.0, depth: 0.75 } };
-      filterName = "**Tremolo**";
-    } else if (filterType === "vibrato") {
-      filters = { vibrato: { frequency: 4.0, depth: 0.75 } };
-      filterName = "**Vibrato**";
+    const applied = await applyFilterForInteraction(interaction, filter);
+    if (!applied.ok) return interaction.editReply({ embeds: [errorNotice(applied.message)] });
+    if (applied.reset) {
+      return interaction.editReply({ embeds: [noticeEmbed(`${E.filter} Applied: **All Filters Removed**`)] });
     }
-
-    if (!filterName) return interaction.editReply(`${E.error} unknown filter.`);
-    await player.setFilters(filters);
-    return interaction.editReply({ embeds: [new EmbedBuilder().setColor(COLOR).setDescription(`${E.filter} Applied: ${filterName}`)] });
+    const desc = applied.description ? `\n-# ${safe(applied.description, 160)}` : "";
+    return interaction.editReply({
+      embeds: [new EmbedBuilder().setColor(COLOR).setDescription(`${E.filter} Applied: **${safe(applied.label, 60)}**${desc}`)],
+    });
   }
 
   // ── BASIC CONTROLS ──

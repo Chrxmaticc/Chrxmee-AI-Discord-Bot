@@ -44,6 +44,20 @@ module.exports = {
       return engine.handleDmCodeModal(interaction).catch(() => {});
     }
 
+    /* ═══════════ autocomplete ═══════════ */
+
+    if (interaction.isAutocomplete()) {
+      const command = client.commands.get(interaction.commandName);
+      if (!command?.autocomplete) return;
+      try {
+        await command.autocomplete(interaction, client);
+      } catch (err) {
+        console.error(`Autocomplete error for ${interaction.commandName}:`, err?.message || err);
+        await interaction.respond([]).catch(() => {});
+      }
+      return;
+    }
+
     /* ═══════════ slash commands ═══════════ */
 
     if (interaction.isChatInputCommand()) {

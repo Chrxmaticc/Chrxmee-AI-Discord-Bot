@@ -52,7 +52,7 @@ const MODULES = {
   music: {
     label: "Music",
     emoji: "<:voice:1485005132621152358>",
-    commands: ["music"],
+    commands: ["music", "playlist", "filters", "vibe"],
     color: 0x7c7ce0
   }
 };
