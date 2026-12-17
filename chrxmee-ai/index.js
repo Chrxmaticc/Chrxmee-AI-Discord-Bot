@@ -2,7 +2,7 @@ console.log(" index.js started");
 
 require('dns').setDefaultResultOrder('ipv4first');
 require("dotenv").config();
-const { Client, GatewayIntentBits, Collection, EmbedBuilder } = require("discord.js");
+const { Client, GatewayIntentBits, Collection, EmbedBuilder, Options } = require("discord.js");
 const fs = require("fs");
 const path = require("path");
 const { Pool } = require("pg");
@@ -42,51 +42,41 @@ async function rotateAvatar(client) {
   }
 }
 
-// ==================== KEEP-ALIVE SERVER ====================
-const http = require("http");
-console.log("Starting keep-alive server...");
-const server = http.createServer(async (req, res) => {
+// ==================== KEEP-ALIVE + DASHBOARD SERVER ====================
+const express = require("express");
+const app = express();
+app.use((req, res, next) => {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET");
-
-  if (req.url === "/stats") {
-    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-    res.end(JSON.stringify({
-      servers: client.guilds?.cache?.size || 0,
-      uptime: process.uptime(),
-      commands: client.commands?.size || 0
-    }));
-  } else if (req.url === "/guilds") {
-    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-    let guilds = [];
-    let attempts = 0;
-    while (attempts < 20) {
-      guilds = client.guilds?.cache?.map(g => ({
-        id: g.id,
-        name: g.name,
-        icon: g.icon,
-        memberCount: g.memberCount
-      })) || [];
-      if (guilds.length > 0) break;
-      attempts++;
-      if (attempts < 20) await new Promise(r => setTimeout(r, 1000));
-    }
-    res.end(JSON.stringify(guilds));
-  } else if (req.url === "/commands") {
-    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-    const commands = client.commands?.map(cmd => ({
-      name: cmd.data.name,
-      description: cmd.data.description,
-      options: cmd.data.options || []
-    })) || [];
-    res.end(JSON.stringify(commands));
-  } else {
-    res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
-    res.end("Chrxmee AI is alive!");
-  }
+  next();
 });
+app.get("/stats", (req, res) => res.json({
+  servers: client.guilds?.cache?.size || 0,
+  uptime: process.uptime(),
+  commands: client.commands?.size || 0,
+}));
+app.get("/guilds", async (req, res) => {
+  let guilds = [];
+  for (let attempt = 0; attempt < 20 && guilds.length === 0; attempt += 1) {
+    guilds = client.guilds?.cache?.map((guild) => ({
+      id: guild.id,
+      name: guild.name,
+      icon: guild.icon,
+      memberCount: guild.memberCount,
+    })) || [];
+    if (guilds.length === 0 && attempt < 19) await new Promise((resolve) => setTimeout(resolve, 1000));
+  }
+  res.json(guilds);
+});
+app.get("/commands", (req, res) => res.json(client.commands?.map((command) => ({
+  name: command.data.name,
+  description: command.data.description,
+  options: command.data.options || [],
+})) || []));
+app.get("/", (req, res) => res.type("text").send("Chrxmee AI is alive!"));
+console.log("Starting keep-alive and dashboard server...");
 const PORT = process.env.PORT || 3000;
-server.listen(PORT, "0.0.0.0", () => {
+const server = app.listen(PORT, "0.0.0.0", () => {
   console.log(`Keep-alive server listening on port ${PORT}`);
 });
 server.on("error", (err) => {
@@ -101,12 +91,18 @@ const client = new Client({
   intents: [
     GatewayIntentBits.Guilds,
     GatewayIntentBits.GuildMessages,
+    GatewayIntentBits.GuildModeration,
     GatewayIntentBits.DirectMessages,
     GatewayIntentBits.GuildMembers,
     GatewayIntentBits.MessageContent,
     GatewayIntentBits.GuildVoiceStates,
   ],
   partials: [1, 2, 3],
+  makeCache: Options.cacheWithLimits({
+    MessageManager: 10,
+    PresenceManager: 0,
+    GuildScheduledEventManager: 0,
+  }),
 });
 
 client.commands = new Collection();
@@ -159,7 +155,7 @@ try {
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
   ssl: { rejectUnauthorized: false },
-  max: 10,
+  max: 3,
   idleTimeoutMillis: 30000,
   connectionTimeoutMillis: 5000,
   keepAlive: true,
@@ -182,6 +178,8 @@ setInterval(async () => {
 }, 30000);
 
 client.pool = pool;
+require("./cogs/protection/store").setPool(pool);
+require("./utils/dashboard").mountDashboard(app, client, pool);
 
 // Everything that used to live only in client.memory now saves to Postgres.
 const { PersistentMap } = require("./utils/state");
@@ -1485,6 +1483,13 @@ console.log("swear_block table ready");
       console.log("[moderation] database ready — configs, cases, warns, notes, watchlist hydrated");
     } catch (err) {
       console.error("[moderation] database init failed:", err.message);
+    }
+
+    try {
+      await require("./cogs/protection/store").ensureTables();
+      console.log("[protection] staff points, ping protection, and audit log tables ready");
+    } catch (err) {
+      console.error("[protection] database init failed:", err.message);
     }
 
     // Inject Rich Presence buttons (Join Server + Watch Twitch)

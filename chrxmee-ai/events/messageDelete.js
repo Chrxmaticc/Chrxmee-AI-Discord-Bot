@@ -1,3 +1,5 @@
+const protectionStore = require("../cogs/protection/store");
+
 module.exports = {
   name: "messageDelete",
   async execute(message) {
@@ -24,5 +26,11 @@ module.exports = {
     channelSnipes.unshift(snipeData);
     if (channelSnipes.length > 5) channelSnipes.pop();
     client.snipes.set(message.channelId, channelSnipes);
+
+    await protectionStore.logProtection(client, message.guild, "message_delete", {
+      actorId: message.author?.id,
+      channelId: message.channelId,
+      details: `Deleted message by ${message.author?.tag || "unknown"} in #${message.channel?.name || "unknown"}: ${(message.content || "(no text)").slice(0, 700)}`,
+    }).catch((error) => console.error("[protection] deleted-message logging failed:", error.message));
   },
 };

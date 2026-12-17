@@ -1,39 +1,27 @@
 const { SlashCommandBuilder, EmbedBuilder } = require("discord.js");
-
-const E = {
-  success: "<:Verified_Icon:1527194184841167010>",
-  error: "<:no:1530373946795364362>",
-  ai: "<:Chrxmaticc_AI:1480094799292928132>",
-  agree: "<:agreed:1525639597135237131>",
-  angry: "<:angry_cry:1526029511882440744>",
-  sneaky: "<:sneaky:1527401423690792970>",
-  money_cry: "<:Money_Cry_Son:1526538340264841257>",
-  cringe_laugh: "<:Cringe_Laughing_Son:1526539082564374710>",
-  point_laugh: "<:PointAndLaughingEmoji:1525657154567016469>",
-};
+const casino = require("../cogs/gambling/casino");
 
 module.exports = {
   data: new SlashCommandBuilder()
     .setName("coinflip")
-    .setDescription("flip the chromed coin"),
-
+    .setDescription("Wager on a coin flip using your economy balance")
+    .addStringOption((option) => option.setName("side").setDescription("Choose heads or tails").setRequired(true)
+      .addChoices({ name: "Heads", value: "heads" }, { name: "Tails", value: "tails" }))
+    .addIntegerOption((option) => option.setName("wager").setDescription("Amount to wager").setRequired(true).setMinValue(1).setMaxValue(1000000)),
   async execute(interaction) {
-    const isButtonSim = interaction.isButton && interaction.isButton();
-    if (!isButtonSim) {
-      try { await interaction.deferReply(); } catch {}
-    }
-
-    const result = Math.random() < 0.5 
-      ? { name: "wumpus", emoji: "<:wumpus_coin:1541899215893041243>" }
-      : { name: "gold", emoji: "<:Gold_Coin_Fortnite:1541899090496069734>" };
-
-    const embed = new EmbedBuilder()
-      .setColor(0x7c7ce0)
-      .setTitle(`${E.ai} coinflip`)
-      .setDescription(`${result.emoji} it landed on **${result.name}**!`)
-      .setFooter({ text: "the coin doesnt lie" })
-      .setTimestamp();
-
-    return interaction.editReply({ embeds: [embed] }).catch(() => interaction.followUp({ embeds: [embed] }));
+    const side = interaction.options.getString("side");
+    const wager = interaction.options.getInteger("wager");
+    const result = Math.random() < 0.5 ? "heads" : "tails";
+    const payout = result === side ? wager * 2 : 0;
+    const settled = await casino.wager(interaction.client, interaction.user.id, wager, payout, "coinflip");
+    if (!settled.ok) return interaction.reply({ content: `Not enough cash. Your balance is **${settled.balance}**.`, ephemeral: true });
+    const won = payout > 0;
+    return interaction.reply({
+      embeds: [new EmbedBuilder()
+        .setColor(won ? 0x57f287 : 0xed4245)
+        .setTitle("Coinflip")
+        .setDescription(`It landed on **${result}**. You ${won ? `won **${wager}**` : `lost **${wager}**`}.`)
+        .addFields({ name: "Balance", value: `${settled.balance}`, inline: true })],
+    });
   },
 };

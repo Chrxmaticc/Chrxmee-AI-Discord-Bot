@@ -1,8 +1,16 @@
 const { store, modlog } = require('../cogs/moderation');
+const protectionStore = require('../cogs/protection/store');
+const staffStore = require('../cogs/protection/staff');
 
 module.exports = {
   name: 'guildMemberRemove',
   async execute(member) {
+    await protectionStore.markMemberLeft(member.guild.id, member.id).catch((error) =>
+      console.error('[ping protection] member leave retention failed:', error.message)
+    );
+    await staffStore.closeOpenShift(member.client, member.guild.id, member.id).catch((error) =>
+      console.error('[staff] member leave shift cleanup failed:', error.message)
+    );
     const config = store.getConfig(member.guild.id);
     if (!config.enabled) return;
 
