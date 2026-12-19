@@ -134,7 +134,7 @@ module.exports = {
         .setTitle(`${E.search} Vibe Mix Queued`)
         .setDescription(description)
         .setFooter({ text: queued.started ? "playback started · change filters with /filters" : "added to the queue · change filters with /filters" });
-      return interaction.editReply({ content: queued.warning || undefined, embeds: [embed] });
+      return interaction.editReply({ embeds: [embed] });
     } catch (err) {
       console.error("[vibe] command failed:", err?.message || err);
       const msg = `${E.error} something went wrong: ${safe(err?.message || err, 180)}`;

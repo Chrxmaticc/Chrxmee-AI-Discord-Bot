@@ -10,15 +10,6 @@ const {
   ButtonStyle,
   ChannelType,
 } = require("discord.js");
-// A music bot that joins a stage starts in the audience and cannot be heard.
-// With Mute Members it can make itself a speaker. Check the channel and the
-// server, so a channel role override can still grant the permission.
-function canUnsuppress(guild, stage) {
-  const me = guild?.members?.me;
-  if (me?.permissions?.has?.(PermissionFlagsBits.MuteMembers)) return true;
-  const perms = me ? stage?.permissionsFor?.(me) : null;
-  return Boolean(perms?.has?.(PermissionFlagsBits.MuteMembers));
-}
 const musicFilters = require("../utils/musicFilters");
 
 const queues = new Map();        // guildId -> track[]
@@ -1073,12 +1064,10 @@ async function enqueueTracksForInteraction(interaction, tracks, opts = {}) {
     textChannels.set(guildId, interaction.channel);
   }
 
-  let stageWarning = null;
   if (!player) {
     const joined = await joinVoice(client, guild, guildId, vc, guild.shardId);
     if (!joined.ok) return { ok: false, message: joined.message };
     player = joined.player;
-    stageWarning = joined.warning || null;
   }
 
   const wasEmpty = queue.length === 0;
@@ -1092,7 +1081,7 @@ async function enqueueTracksForInteraction(interaction, tracks, opts = {}) {
     }
   }
   refreshStoredPanel(client, guildId).catch(() => {});
-  return { ok: true, added: list.length, started: wasEmpty, queueLength: queue.length, warning: stageWarning };
+  return { ok: true, added: list.length, started: wasEmpty, queueLength: queue.length };
 }
 
 function snapshotQueueForPlaylist(guildId) {
@@ -1603,34 +1592,6 @@ async function reconcilePlayer(client, guild, guildId) {
 // Join voice and make sure the bot is still in the channel a moment later.
 // Discord now refuses old voice clients (DAVE), so a join can look fine and
 // then drop within seconds.
-// After the bot joins a stage, make it a speaker so the audience can hear it.
-// Returns null when the bot is not suppressed anymore (or may be a speaker).
-async function makeStageSpeaker(client, guild, vc) {
-  if (vc?.type !== ChannelType.GuildStageVoice) return null;
-  if (!canUnsuppress(guild, vc)) {
-    return `${E.warn} i joined the stage as an audience member. i need the **Mute Members** permission to be a speaker, so music will play once a stage moderator moves me up.`;
-  }
-  const me = guild?.members?.me;
-  let voice = me?.voice;
-  if (!voice) {
-    await guild?.members?.fetch?.({ user: client.user?.id, force: true }).catch(() => {});
-    voice = me?.voice;
-  }
-  if (!voice?.setSuppressed) {
-    return `${E.warn} i could not make myself a speaker in the stage. move me up in the stage to hear the music.`;
-  }
-  if (voice.suppress === false) return null;
-  try {
-    await voice.setSuppressed(false);
-    return null;
-  } catch (err) {
-    // The voice state may still show old data. Check it before giving up.
-    if (voice.suppress === false) return null;
-    console.warn("[music] could not make the bot a stage speaker:", err?.message || err);
-    return `${E.warn} i could not make myself a speaker in the stage. move me up in the stage to hear the music.`;
-  }
-}
-
 async function joinVoice(client, guild, guildId, vc, shardId) {
   const key = String(guildId);
   const node = getNode(client);
@@ -1678,8 +1639,7 @@ async function joinVoice(client, guild, guildId, vc, shardId) {
       await stopAndLeave(client, guildId).catch(() => {});
       return { ok: false, message: `${E.error} could not stay in **${safe(vc.name, 60)}**. ${why}` };
     }
-    const stageWarning = await makeStageSpeaker(client, guild, vc);
-    return { ok: true, player, warning: stageWarning };
+    return { ok: true, player };
   } finally {
     liveJoins.delete(key);
   }
@@ -2442,7 +2402,7 @@ async function run(interaction) {
 
     const joined = await joinVoice(client, interaction.guild, guildId, vc, interaction.guild.shardId);
     if (!joined.ok) return interaction.editReply(joined.message);
-    return interaction.editReply(`${E.voice} joined **${safe(vc.name, 60)}**.${joined.warning ? `\n${joined.warning}` : ""}`);
+    return interaction.editReply(`${E.voice} joined **${safe(vc.name, 60)}**.`);
   }
 
   // ── SOURCES ──
@@ -2543,12 +2503,10 @@ async function run(interaction) {
     }
     if (musicMeta) tracksToAdd[0].__music = musicMeta;
 
-    let stageWarning = null;
     if (!player) {
       const joined = await joinVoice(client, interaction.guild, guildId, vc, interaction.guild.shardId);
       if (!joined.ok) return interaction.editReply(joined.message);
       player = joined.player;
-      stageWarning = joined.warning || null;
     }
 
     const wasEmpty = queue.length === 0;
@@ -2566,7 +2524,7 @@ async function run(interaction) {
       .setTitle(`${E.voice} Added to Queue`)
       .setDescription(added);
 
-    return interaction.editReply({ content: stageWarning || undefined, embeds: [embed] });
+    return interaction.editReply({ embeds: [embed] });
   }
 
   // ── PLAYER MARKERS ──

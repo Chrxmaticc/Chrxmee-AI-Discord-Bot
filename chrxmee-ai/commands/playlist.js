@@ -451,7 +451,7 @@ async function runPlaylist(interaction) {
       )
       .setFooter({ text: queued.started ? "playback started" : "added to the end of the queue" });
     if (skipped) embed.addFields({ name: "Skipped", value: `${E.warn} ${skipped} blocked song(s) skipped`, inline: false });
-    return interaction.editReply({ content: queued.warning || undefined, embeds: [embed] });
+    return interaction.editReply({ embeds: [embed] });
   }
 
   if (sub === "view") {
