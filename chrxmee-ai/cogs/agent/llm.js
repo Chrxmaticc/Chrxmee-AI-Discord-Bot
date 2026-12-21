@@ -1,7 +1,7 @@
 // cogs/agent/llm.js — tool-calling chat client for the server agent.
 // Tries the free Kilo gateway models first, then Groq / Navy.
 
-const { getKiloFreeModels, getKiloCap, cleanModelOutput, MODELS } = require("../../tools");
+const { getKiloFreeModels, getKiloCap, cleanModelOutput, extractTextToolCalls, MODELS } = require("../../tools");
 
 const KILO_URL = "https://api.kilo.ai/api/gateway/chat/completions";
 const KILO_HEADERS = {
@@ -12,19 +12,23 @@ const KILO_HEADERS = {
   "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36",
 };
 
-function parseMessage(data) {
+function parseMessage(data, knownNames) {
   const choice = (data?.choices || [])[0] || {};
   const message = choice.message || {};
-  const toolCalls = Array.isArray(message.tool_calls) && message.tool_calls.length
+  const nativeCalls = Array.isArray(message.tool_calls) && message.tool_calls.length
     ? message.tool_calls
     : [];
-  let content = typeof message.content === "string" ? message.content : "";
-  content = cleanModelOutput(content.replace(/<think>[\s\S]*?<\/think>/g, ""));
+  const raw = typeof message.content === "string" ? message.content : "";
+  // Some Kilo free models print tool calls as text: <|tool_call:start|>name="x" <parameter=k>v</parameter> <|tool_call:end|>
+  const textParsed = extractTextToolCalls(raw.replace(/ thinking[\s\S]*?<\/think>/g, ""), knownNames);
+  const content = cleanModelOutput(textParsed.content);
+  const toolCalls = nativeCalls.length ? nativeCalls : textParsed.toolCalls;
   return { content, toolCalls };
 }
 
 async function agentChat(messages, { tools = [], temperature = 0.3, maxTokens = 1024 } = {}) {
   const attempts = [];
+  const knownNames = tools.map((t) => t.function?.name).filter(Boolean);
 
   let chain = [];
   try { chain = await getKiloFreeModels(); } catch {}
@@ -47,7 +51,7 @@ async function agentChat(messages, { tools = [], temperature = 0.3, maxTokens = 
       if (res.status === 429) { attempts.push(`${model}: rate-limited`); continue; }
       if (!res.ok) { attempts.push(`${model}: http ${res.status}`); continue; }
       const data = await res.json();
-      const parsed = parseMessage(data);
+      const parsed = parseMessage(data, knownNames);
       if (parsed.toolCalls.length || (parsed.content && parsed.content.length > 1)) {
         return { content: parsed.content, toolCalls: parsed.toolCalls, model };
       }
@@ -84,7 +88,7 @@ async function agentChat(messages, { tools = [], temperature = 0.3, maxTokens = 
         });
         if (!res.ok) { attempts.push(`${provider.name}: http ${res.status}`); continue; }
         const data = await res.json();
-        const parsed = parseMessage(data);
+        const parsed = parseMessage(data, knownNames);
         if (parsed.toolCalls.length || (parsed.content && parsed.content.length > 1)) {
           return { content: parsed.content, toolCalls: parsed.toolCalls, model: `${provider.name}/${provider.id}` };
         }

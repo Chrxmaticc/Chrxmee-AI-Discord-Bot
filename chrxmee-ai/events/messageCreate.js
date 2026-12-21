@@ -5,7 +5,7 @@ const { handleKeywords } = require("../commands/keyword-responder");
 const { handleMessage: handleUwuify } = require("../commands/uwuify");
 const {
   detectTool, executeTool, fetch_url, unfurl, looksLikeLarp,
-  buildUrlFallbackReply, WEB_TOOLS_SCHEMA, cleanModelOutput,
+  buildUrlFallbackReply, WEB_TOOLS_SCHEMA, cleanModelOutput, extractTextToolCalls,
   kiloChat, KiloError, KILO_MODELS, getKiloFreeModels, getKiloCap,
   callVision, extractImageUrls, VISION_MODELS,
 } = require("../tools");
@@ -260,10 +260,14 @@ async function kiloCall(messages, temperature, maxTokens) {
       try { data = await res.json(); } catch { attempts.push(`${model}: bad json`); break; }
       const choice = (data.choices || [{}])[0];
       const message = choice.message || {};
-      if (message.tool_calls?.length) {
+      const raw = typeof message.content === "string" ? message.content : "";
+      const noThink = raw.replace(/ thinking[\s\S]*?<\/think>/g, "");
+      const textParsed = extractTextToolCalls(noThink, (WEB_TOOLS_SCHEMA || []).map((t) => t.function?.name));
+      const calls = message.tool_calls?.length ? message.tool_calls : textParsed.toolCalls;
+      if (calls.length) {
         try {
           const toolResults = [];
-          for (const tc of message.tool_calls.slice(0, 3)) {
+          for (const tc of calls.slice(0, 3)) {
             const name = tc.function?.name;
             let args = {};
             try { args = JSON.parse(tc.function?.arguments || "{}"); } catch {}
@@ -272,7 +276,8 @@ async function kiloCall(messages, temperature, maxTokens) {
               : `unknown tool: ${name}`;
             toolResults.push({ role: "tool", tool_call_id: tc.id, content: String(out).slice(0, 4000) });
           }
-          const follow = await fetch(KILO_URL, { method: "POST", headers: KILO_HEADERS, body: JSON.stringify({ model, messages: [...trimmed, message, ...toolResults], stream: false, temperature, max_tokens: Math.min(100000, cap) }) });
+          const assistantMsg = message.tool_calls?.length ? message : { ...message, content: message.content || "", tool_calls: calls };
+          const follow = await fetch(KILO_URL, { method: "POST", headers: KILO_HEADERS, body: JSON.stringify({ model, messages: [...trimmed, assistantMsg, ...toolResults], stream: false, temperature, max_tokens: Math.min(100000, cap) }) });
           if (follow.ok) {
             const fraw = (await follow.json()).choices?.[0]?.message?.content || "";
             const fcontent = cleanModelOutput(fraw.replace(/<think>[\s\S]*?<\/think>/g, ""));
@@ -281,11 +286,9 @@ async function kiloCall(messages, temperature, maxTokens) {
         } catch (err) { attempts.push(`${model}: tool-exec ${err.message.slice(0, 80)}`); }
         break;
       }
-      const raw = typeof message.content === "string" ? message.content : "";
-      const noThink = raw.replace(/<think>[\s\S]*?<\/think>/g, "");
-      const content = cleanModelOutput(noThink);
+      const content = cleanModelOutput(textParsed.content);
       if (content && content.length > 2) return content;
-      if (message.tool_calls?.length) break;
+      if (calls.length) break;
       attempts.push(`${model}: empty (finish=${choice.finish_reason})`);
       if (attempt === 0) await new Promise(r => setTimeout(r, 300));
     }

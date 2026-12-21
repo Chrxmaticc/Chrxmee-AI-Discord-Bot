@@ -54,10 +54,12 @@ function stripSafety(text) {
 function stripSpecialTokens(text) {
   if (!text || typeof text !== "string") return "";
   let out = text;
-  out = out.replace(/<\|[^|>]*\|>/g, "");
+  // drop whole text-form tool call blocks first, before stray tokens are removed
   out = out.replace(/<\|tool_calls_section_begin\|>[\s\S]*?<\|tool_calls_section_end\|>/g, "");
   out = out.replace(/<\|tool_call_begin\|>[\s\S]*?<\|tool_call_end\|>/g, "");
   out = out.replace(/<\|tool_call_start\|>[\s\S]*?<\|tool_call_end\|>/g, "");
+  out = out.replace(/<\|\s*tool_call\s*:\s*start\s*\|>[\s\S]*?<\|\s*tool_call\s*:\s*end\s*\|>/g, "");
+  out = out.replace(/<\|[^|>]*\|>/g, "");
   out = out.replace(/\[\s*(?:functions\.)?\w+\s*\([^)]*\)\s*\]/g, "");
   out = out.replace(/^\s*assistant\s*$/gim, "");
   out = out.replace(/\{\s*"?(?:tool|function|name)"?\s*:\s*"[^"]+"\s*,\s*"?(?:arguments|parameters)"?\s*:[\s\S]*?\}/g, "");
@@ -67,6 +69,91 @@ function stripSpecialTokens(text) {
 
 function cleanModelOutput(text) {
   return stripSpecialTokens(stripSafety(text || ""));
+}
+
+/**
+ * Pull text-form tool calls out of model text. Handles Nemotron / NVIDIA style blocks:
+ * <|tool_call:start|>name="tool" <parameter=key>value</parameter> <|tool_call:end|>
+ * Returns the clean text and the calls found (filtered to knownNames when given).
+ */
+function extractTextToolCalls(text, knownNames) {
+  const s = String(text || "");
+  const norm = (n) => String(n || "").trim().toLowerCase().replace(/[\s.-]+/g, "_").replace(/[^a-z0-9_]/g, "");
+  const known = Array.isArray(knownNames) && knownNames.length ? knownNames.map(norm) : null;
+  const coerce = (v) => {
+    const t = String(v || "").trim();
+    if (t === "true") return true;
+    if (t === "false") return false;
+    if (/^-?\d+(\.\d+)?$/.test(t)) return Number(t);
+    if ((t.startsWith("{") && t.endsWith("}")) || (t.startsWith("[") && t.endsWith("]"))) {
+      try { return JSON.parse(t); } catch {}
+    }
+    if (t.startsWith('"') && t.endsWith('"')) {
+      try { return JSON.parse(t); } catch { return t.slice(1, -1); }
+    }
+    if (t.startsWith("'") && t.endsWith("'")) return t.slice(1, -1);
+    return t;
+  };
+  const NC_OPEN = /^<\|\s*tool_call\s*:\s*start\s*\|>/i;
+  const NC_CLOSE = /^<\|\s*tool_call\s*:\s*end\s*\|>/i;
+  const NC_CLOSE_ANY = /<\|\s*tool_call\s*:\s*end\s*\|>/i;
+  const calls = [];
+  let out = "";
+  let i = 0;
+  while (i < s.length) {
+    const lt = s.indexOf("<", i);
+    if (lt < 0) { out += s.slice(i); break; }
+    out += s.slice(i, lt);
+    const rest = s.slice(lt);
+    const ncOpen = rest.match(NC_OPEN);
+    if (ncOpen) {
+      const afterOpen = rest.slice(ncOpen[0].length);
+      const close = afterOpen.match(NC_CLOSE_ANY);
+      const inner = close ? afterOpen.slice(0, close.index) : afterOpen;
+      i = lt + ncOpen[0].length + (close ? close.index + close[0].length : afterOpen.length);
+      let name = "";
+      const nm = inner.match(/\bname\s*=\s*["']?([\w.-]+)["']?/i);
+      if (nm) name = nm[1];
+      const args = {};
+      const re = /<\s*parameter\s*=\s*["']?([\w.-]+)["']?\s*>([\s\S]*?)<\s*\/\s*parameter\s*>/gi;
+      let m;
+      while ((m = re.exec(inner))) args[m[1]] = coerce(m[2]);
+      if (!Object.keys(args).length) {
+        // Fallback: a JSON arguments object inside the block.
+        const first = inner.indexOf("{");
+        const last = inner.lastIndexOf("}");
+        if (first >= 0 && last > first) {
+          try {
+            const o = JSON.parse(inner.slice(first, last + 1));
+            if (o && typeof o === "object" && !Array.isArray(o)) {
+              if (!name && typeof o.name === "string") name = o.name;
+              for (const [k, v] of Object.entries(o)) {
+                if (["name", "tool", "tool_name"].includes(k)) continue;
+                args[k] = v;
+              }
+            }
+          } catch {}
+        }
+      }
+      const cleanName = norm(name);
+      if (cleanName && (!known || known.includes(cleanName))) {
+        calls.push({
+          id: `text_${Math.random().toString(36).slice(2, 10)}`,
+          type: "function",
+          function: { name: cleanName, arguments: JSON.stringify(args) },
+        });
+      }
+      continue;
+    }
+    const ncClose = rest.match(NC_CLOSE);
+    if (ncClose) { i = lt + ncClose[0].length; continue; }
+    out += "<";
+    i = lt + 1;
+  }
+  return {
+    content: out.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim(),
+    toolCalls: calls,
+  };
 }
 
 const LARP_PATTERNS = [
@@ -827,10 +914,15 @@ async function kiloChat(messages, { tools = WEB_TOOLS_SCHEMA, temperature = 0.7,
       try { data = await res.json(); } catch { attempts.push(`${model}: bad json`); break; }
       const choice = (data.choices || [{}])[0];
       const message = choice.message || {};
-      if (message.tool_calls?.length && tools) {
+      const raw = typeof message.content === "string" ? message.content : "";
+      const noThink = raw.replace(/ thinking[\s\S]*?<\/think>/g, "");
+      const toolList = tools || WEB_TOOLS_SCHEMA;
+      const textParsed = extractTextToolCalls(noThink, toolList.map((t) => t.function?.name));
+      const calls = message.tool_calls?.length ? message.tool_calls : textParsed.toolCalls;
+      if (calls.length && tools) {
         try {
           const toolResults = [];
-          for (const tc of message.tool_calls.slice(0, 3)) {
+          for (const tc of calls.slice(0, 3)) {
             const name = tc.function?.name;
             let args = {};
             try { args = JSON.parse(tc.function?.arguments || "{}"); } catch {}
@@ -840,7 +932,8 @@ async function kiloChat(messages, { tools = WEB_TOOLS_SCHEMA, temperature = 0.7,
             toolResults.push({ role: "tool", tool_call_id: tc.id, content: String(out).slice(0, 4000) });
           }
           const bigMax = Math.min(100000, cap);
-          const follow = await fetch(KILO_URL, { method: "POST", headers: KILO_HEADERS, body: JSON.stringify({ model, messages: [...messages, message, ...toolResults], stream: false, temperature, max_tokens: bigMax }) });
+          const assistantMsg = message.tool_calls?.length ? message : { ...message, content: message.content || "", tool_calls: calls };
+          const follow = await fetch(KILO_URL, { method: "POST", headers: KILO_HEADERS, body: JSON.stringify({ model, messages: [...messages, assistantMsg, ...toolResults], stream: false, temperature, max_tokens: bigMax }) });
           if (follow.ok) {
             const fdata = await follow.json();
             const fraw = fdata.choices?.[0]?.message?.content || "";
@@ -850,10 +943,8 @@ async function kiloChat(messages, { tools = WEB_TOOLS_SCHEMA, temperature = 0.7,
         } catch (err) { attempts.push(`${model}: tool-exec ${err.message.slice(0, 80)}`); }
         break;
       }
-      const raw = typeof message.content === "string" ? message.content : "";
-      const noThink = raw.replace(/<think>[\s\S]*?<\/think>/g, "");
-      const content = cleanModelOutput(noThink);
-      if (content && content.length > 2) return { content, tool_calls: message.tool_calls || [] };
+      const content = cleanModelOutput(textParsed.content);
+      if (content && content.length > 2) return { content, tool_calls: calls };
       attempts.push(`${model}: empty (finish=${choice.finish_reason})`);
       if (attempt === 0) await new Promise(r => setTimeout(r, 300));
     }
@@ -1383,6 +1474,7 @@ module.exports = {
   stripSafety,
   stripSpecialTokens,
   cleanModelOutput,
+  extractTextToolCalls,
   looksLikeLarp,
   buildUrlFallbackReply,
   summarizeHistory,
