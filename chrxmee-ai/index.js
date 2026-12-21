@@ -194,6 +194,8 @@ setInterval(async () => {
 client.pool = pool;
 require("./cogs/protection/store").setPool(pool);
 require("./utils/dashboard").mountDashboard(app, client, pool);
+// Website bridge: lets the Chromed website use this bot (check servers, DMs, admin actions).
+require("./utils/websiteBridge").mountBridge(app, client);
 
 // Everything that used to live only in client.memory now saves to Postgres.
 const { PersistentMap } = require("./utils/state");
