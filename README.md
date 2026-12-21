@@ -38,6 +38,12 @@ Preferred communication style: Simple, everyday language.
 The dashboard callback defaults to `${DASHBOARD_BASE_URL || http://localhost:${PORT || 3000}}/auth/callback`.
 Set `NODE_ENV=production` or an HTTPS `DASHBOARD_BASE_URL` so session cookies use the `Secure` flag. OAuth uses `identify` and `guilds` scopes, and only displays servers where the signed-in user has Manage Server permission. The dashboard is read-only, uses no external scripts, and sends a strict Content Security Policy. The bot stores dashboard and protection data in the existing PostgreSQL database; the pool is capped at three connections.
 
+### Website bridge (Chromed web app <-> bot)
+- The bot serves `POST /bridge` for the Chromed website. Requests must send the shared secret in the `x-chromed-secret` header; the bot checks it against `DISCORD_BRIDGE_SECRET`. Without that env var the endpoint answers 503.
+- `/bridge` lets the website look up a Discord invite (is the bot in that server?), read server info (channels, roles, members, recent messages) for a linked member, send DMs, and reuse the `/agent` server tools (channels, roles, moderation, nicknames, messages, invites) for a linked member who has the Administrator role or owns the server.
+- `/link code:<code>` links a Discord account to a Chromed website account. The code comes from Chromed -> Apps -> Discord (valid 15 minutes). The command calls `${CHROMED_WEB_URL}/api/discord/link` with the bridge secret. It works in servers and DMs.
+- Bot env vars for the bridge: `DISCORD_BRIDGE_SECRET` (same value as on the website) and `CHROMED_WEB_URL` (the website URL, e.g. `https://your-app.vercel.app`). On the website side set `DISCORD_BOT_URL` (this bot's public base URL where `/stats` answers) and the same `DISCORD_BRIDGE_SECRET`.
+
 ### Staff, protection, and casino
 - `/staff` manages staff profiles, duty clock in/out, status, infractions, promotions, reviews, points (`leaderboard`, `give`, `reset`, `configure`), activity checks (`start`, `view`, `end`), and leave requests (`request`, `view`, `list`).
 - `/pingprotection` manages protected users/roles, allowlists, thresholds, escalation rules, retention, history panels, and `toggle` to pause protection for yourself for 15 minutes.
