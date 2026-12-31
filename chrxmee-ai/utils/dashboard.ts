@@ -1,11 +1,35 @@
-const crypto = require("crypto");
-const { rateLimit } = require("express-rate-limit");
+// utils/dashboard.ts
+// Discord OAuth2 read-only server dashboard mounted on the bot's Express app.
+
+import crypto from "node:crypto";
+import { rateLimit } from "express-rate-limit";
+import type { CookieOptions, Express, Request, Response } from "express";
+import type { Pool, QueryResultRow } from "pg";
+import type { Client } from "discord.js";
 
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 const STATE_TTL_MS = 10 * 60 * 1000;
 const MAX_ENTRIES = 500;
-const sessions = new Map();
-const oauthStates = new Map();
+
+interface DashboardGuild {
+  id: string;
+  name: string;
+  icon: string | null;
+}
+
+interface DashboardSession {
+  userId: string;
+  username: string;
+  guilds: DashboardGuild[];
+  expiresAt: number;
+}
+
+interface Row extends QueryResultRow {
+  [column: string]: any;
+}
+
+const sessions = new Map<string, DashboardSession>();
+const oauthStates = new Map<string, number>();
 
 const authLimiter = rateLimit({
   windowMs: 10 * 60_000,
@@ -20,7 +44,7 @@ const dashboardRequestLimiter = rateLimit({
   legacyHeaders: false,
 });
 
-const SECURITY_HEADERS = {
+const SECURITY_HEADERS: Record<string, string> = {
   "X-Content-Type-Options": "nosniff",
   "X-Frame-Options": "DENY",
   "Referrer-Policy": "no-referrer",
@@ -58,19 +82,21 @@ code{background:#17223b;border-radius:6px;padding:1px 5px;font-size:13px}
 .error{color:#fca5a5}
 `;
 
-function escapeHtml(value) {
-  return String(value ?? "").replace(/[&<>"']/g, (char) => ({
-    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
-  })[char]);
+const HTML_ESCAPES: Record<string, string> = {
+  "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+};
+
+function escapeHtml(value: unknown): string {
+  return String(value ?? "").replace(/[&<>"']/g, (char) => HTML_ESCAPES[char]);
 }
 
-function formatDate(value) {
-  const date = value ? new Date(value) : null;
+function formatDate(value: unknown): string {
+  const date = value ? new Date(value as string | number | Date) : null;
   if (!date || Number.isNaN(date.getTime())) return "—";
   return date.toLocaleString("en-US", { dateStyle: "medium", timeStyle: "short", timeZone: "UTC" }) + " UTC";
 }
 
-function cookieValue(req, name) {
+function cookieValue(req: Request, name: string): string | null {
   const cookies = String(req.headers.cookie || "").split(";");
   const item = cookies.find((cookie) => cookie.trim().startsWith(`${name}=`));
   if (!item) return null;
@@ -81,32 +107,35 @@ function cookieValue(req, name) {
   }
 }
 
-function saveEntry(map, key, value) {
-  if (map.size >= MAX_ENTRIES && !map.has(key)) map.delete(map.keys().next().value);
+function saveEntry<T>(map: Map<string, T>, key: string, value: T): void {
+  if (map.size >= MAX_ENTRIES && !map.has(key)) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
   map.set(key, value);
 }
 
-function applySecurityHeaders(res) {
+function applySecurityHeaders(res: Response): void {
   res.set(SECURITY_HEADERS);
 }
 
-function sendHtml(res, status, html) {
+function sendHtml(res: Response, status: number, html: string): void {
   applySecurityHeaders(res);
-  return res.status(status).type("html").send(html);
+  res.status(status).type("html").send(html);
 }
 
-function redirect(res, location) {
+function redirect(res: Response, location: string): void {
   applySecurityHeaders(res);
-  return res.redirect(location);
+  res.redirect(location);
 }
 
-function page(title, content) {
+function page(title: string, content: string): string {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(title)} · Chrxmee</title><style>${STYLE}</style></head><body><main class="wrap"><header class="top"><a class="brand" href="/dashboard">Chrxmee AI</a><nav class="nav"><a href="/dashboard">Servers</a><a href="/auth/logout">Log out</a></nav></header>${content}</main></body></html>`;
 }
 
-function sessionFrom(req, res, secureCookie) {
+function sessionFrom(req: Request, res: Response, secureCookie: boolean): DashboardSession | null {
   const id = cookieValue(req, "chrxmee_session");
-  const session = id && sessions.get(id);
+  const session = id ? sessions.get(id) : undefined;
   if (!session || session.expiresAt <= Date.now()) {
     if (id) sessions.delete(id);
     res.clearCookie("chrxmee_session", { httpOnly: true, sameSite: "lax", secure: secureCookie, path: "/" });
@@ -116,11 +145,28 @@ function sessionFrom(req, res, secureCookie) {
   return session;
 }
 
-function mountDashboard(app, client, pool) {
-  const origin = () => String(process.env.DASHBOARD_BASE_URL || `http://localhost:${process.env.PORT || 3000}`).replace(/\/+$/, "");
-  const redirectUri = () => process.env.DASHBOARD_REDIRECT_URI || `${origin()}/auth/callback`;
+interface DiscordTokenResponse {
+  access_token?: string;
+}
+
+interface DiscordUserResponse {
+  id: string;
+  username: string;
+  global_name?: string | null;
+}
+
+interface DiscordGuildResponse {
+  id: string;
+  name?: string;
+  icon?: string | null;
+  permissions?: string;
+}
+
+export function mountDashboard(app: Express, client: Client, pool: Pool): void {
+  const origin = (): string => String(process.env.DASHBOARD_BASE_URL || `http://localhost:${process.env.PORT || 3000}`).replace(/\/+$/, "");
+  const redirectUri = (): string => process.env.DASHBOARD_REDIRECT_URI || `${origin()}/auth/callback`;
   const secureCookie = process.env.NODE_ENV === "production" || redirectUri().startsWith("https://");
-  const cookieOptions = (maxAge) => ({
+  const cookieOptions = (maxAge: number): CookieOptions => ({
     httpOnly: true,
     sameSite: "lax",
     secure: secureCookie,
@@ -136,7 +182,8 @@ function mountDashboard(app, client, pool) {
 
   app.get("/auth/login", authLimiter, (req, res) => {
     if (!process.env.CLIENT_ID || !process.env.CLIENT_SECRET) {
-      return res.status(503).type("text").send("Dashboard OAuth is not configured.");
+      res.status(503).type("text").send("Dashboard OAuth is not configured.");
+      return;
     }
     const state = crypto.randomBytes(24).toString("hex");
     saveEntry(oauthStates, state, Date.now() + STATE_TTL_MS);
@@ -148,7 +195,7 @@ function mountDashboard(app, client, pool) {
       scope: "identify guilds",
       state,
     });
-    return redirect(res, `https://discord.com/oauth2/authorize?${params}`);
+    redirect(res, `https://discord.com/oauth2/authorize?${params}`);
   });
 
   app.get("/auth/callback", authLimiter, async (req, res) => {
@@ -158,18 +205,20 @@ function mountDashboard(app, client, pool) {
     oauthStates.delete(state);
     res.clearCookie("chrxmee_oauth_state", { httpOnly: true, sameSite: "lax", secure: secureCookie, path: "/" });
     if (!state || state !== expectedState || !expiresAt || expiresAt <= Date.now()) {
-      return res.status(400).type("text").send("Invalid or expired OAuth state.");
+      res.status(400).type("text").send("Invalid or expired OAuth state.");
+      return;
     }
     if (typeof req.query.code !== "string") {
-      return res.status(400).type("text").send("Discord did not return an authorization code.");
+      res.status(400).type("text").send("Discord did not return an authorization code.");
+      return;
     }
     try {
       const tokenResponse = await fetch("https://discord.com/api/v10/oauth2/token", {
         method: "POST",
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
         body: new URLSearchParams({
-          client_id: process.env.CLIENT_ID,
-          client_secret: process.env.CLIENT_SECRET,
+          client_id: process.env.CLIENT_ID || "",
+          client_secret: process.env.CLIENT_SECRET || "",
           grant_type: "authorization_code",
           code: req.query.code,
           redirect_uri: redirectUri(),
@@ -177,7 +226,7 @@ function mountDashboard(app, client, pool) {
         signal: AbortSignal.timeout(10000),
       });
       if (!tokenResponse.ok) throw new Error(`OAuth token exchange failed (${tokenResponse.status})`);
-      const token = await tokenResponse.json();
+      const token = (await tokenResponse.json()) as DiscordTokenResponse;
       if (!token.access_token) throw new Error("OAuth token response was missing an access token");
       const authHeaders = { Authorization: `Bearer ${token.access_token}` };
       const [userResponse, guildResponse] = await Promise.all([
@@ -185,12 +234,12 @@ function mountDashboard(app, client, pool) {
         fetch("https://discord.com/api/v10/users/@me/guilds", { headers: authHeaders, signal: AbortSignal.timeout(10000) }),
       ]);
       if (!userResponse.ok || !guildResponse.ok) throw new Error("Discord profile request failed.");
-      const user = await userResponse.json();
-      const guilds = await guildResponse.json();
-      const manageableGuilds = (Array.isArray(guilds) ? guilds : [])
+      const user = (await userResponse.json()) as DiscordUserResponse;
+      const guilds = (await guildResponse.json()) as unknown;
+      const manageableGuilds: DashboardGuild[] = (Array.isArray(guilds) ? (guilds as DiscordGuildResponse[]) : [])
         .filter((guild) => {
           try {
-            return (BigInt(guild.permissions) & 0x20n) === 0x20n;
+            return (BigInt(guild.permissions ?? "0") & 0x20n) === 0x20n;
           } catch {
             return false;
           }
@@ -204,10 +253,10 @@ function mountDashboard(app, client, pool) {
         expiresAt: Date.now() + SESSION_TTL_MS,
       });
       res.cookie("chrxmee_session", sessionId, cookieOptions(SESSION_TTL_MS));
-      return redirect(res, "/dashboard");
+      redirect(res, "/dashboard");
     } catch (error) {
-      console.error("[dashboard] OAuth callback failed:", error.message);
-      return res.status(502).type("text").send("Discord sign-in failed. Please try again.");
+      console.error("[dashboard] OAuth callback failed:", error instanceof Error ? error.message : String(error));
+      res.status(502).type("text").send("Discord sign-in failed. Please try again.");
     }
   });
 
@@ -215,34 +264,40 @@ function mountDashboard(app, client, pool) {
     const id = cookieValue(req, "chrxmee_session");
     if (id) sessions.delete(id);
     res.clearCookie("chrxmee_session", { httpOnly: true, sameSite: "lax", secure: secureCookie, path: "/" });
-    return redirect(res, "/");
+    redirect(res, "/");
   });
 
   app.get("/dashboard", dashboardRequestLimiter, (req, res) => {
     const session = sessionFrom(req, res, secureCookie);
     if (!session) {
-      return sendHtml(res, 200, page("Dashboard",
+      sendHtml(res, 200, page("Dashboard",
         '<h1>Server dashboard</h1><p class="muted">Sign in with Discord to view servers where you have Manage Server.</p><p><a class="btn" href="/auth/login">Continue with Discord</a></p>'));
+      return;
     }
     const visibleGuilds = session.guilds.filter((guild) => client.guilds.cache.has(guild.id));
     const cards = visibleGuilds.map((guild) =>
       `<a class="card" href="/dashboard/${encodeURIComponent(guild.id)}/staff"><h2>${escapeHtml(guild.name)}</h2><p class="muted">Open server dashboard</p></a>`
     ).join("");
-    return sendHtml(res, 200, page("Your servers",
+    sendHtml(res, 200, page("Your servers",
       `<h1>Your servers</h1><p class="muted">Signed in as ${escapeHtml(session.username)}. Servers require Manage Server permission.</p><section class="grid">${cards || '<p class="muted">No manageable servers found where the bot is present.</p>'}</section>`));
   });
 
   app.get("/dashboard/:guildId/:section", dashboardRequestLimiter, async (req, res) => {
     const session = sessionFrom(req, res, secureCookie);
-    if (!session) return redirect(res, "/auth/login");
+    if (!session) {
+      redirect(res, "/auth/login");
+      return;
+    }
     const { guildId, section } = req.params;
     const guild = session.guilds.find((item) => item.id === guildId);
     if (!guild || !client.guilds.cache.has(guildId)) {
-      return sendHtml(res, 403, page("Forbidden", '<h1>Not available</h1><p>This server is not available to your account or the bot.</p>'));
+      sendHtml(res, 403, page("Forbidden", '<h1>Not available</h1><p>This server is not available to your account or the bot.</p>'));
+      return;
     }
     const sections = ["staff", "protection", "logs", "casino"];
     if (!sections.includes(section)) {
-      return sendHtml(res, 404, page("Not found", '<h1>Unknown dashboard section</h1><p class="muted">Pick a section from the navigation.</p>'));
+      sendHtml(res, 404, page("Not found", '<h1>Unknown dashboard section</h1><p class="muted">Pick a section from the navigation.</p>'));
+      return;
     }
     const links = sections
       .map((item) => `<a class="pill${section === item ? " active" : ""}" href="/dashboard/${encodeURIComponent(guildId)}/${item}">${item}</a>`)
@@ -251,17 +306,17 @@ function mountDashboard(app, client, pool) {
     try {
       if (section === "staff") {
         const [settings, leaderboard, leaves, checks, infractions, promotions] = await Promise.all([
-          pool.query("SELECT staff_role_id, points_per_msg, points_per_mod, staff_cooldown_sec FROM guild_settings WHERE guild_id = $1", [guildId]),
-          pool.query("SELECT user_id, points FROM staff_points WHERE guild_id = $1 ORDER BY points DESC LIMIT 20", [guildId]),
-          pool.query("SELECT user_id, type, reason, start_date, end_date, status FROM loa_requests WHERE guild_id = $1 AND status IN ('PENDING', 'APPROVED') AND end_date > NOW() ORDER BY created_at DESC LIMIT 20", [guildId]),
-          pool.query(`SELECT c.id, c.channel_id, c.end_time, COUNT(r.id)::integer AS responses
+          pool.query<Row>("SELECT staff_role_id, points_per_msg, points_per_mod, staff_cooldown_sec FROM guild_settings WHERE guild_id = $1", [guildId]),
+          pool.query<Row>("SELECT user_id, points FROM staff_points WHERE guild_id = $1 ORDER BY points DESC LIMIT 20", [guildId]),
+          pool.query<Row>("SELECT user_id, type, reason, start_date, end_date, status FROM loa_requests WHERE guild_id = $1 AND status IN ('PENDING', 'APPROVED') AND end_date > NOW() ORDER BY created_at DESC LIMIT 20", [guildId]),
+          pool.query<Row>(`SELECT c.id, c.channel_id, c.end_time, COUNT(r.id)::integer AS responses
             FROM activity_checks c LEFT JOIN activity_check_responses r ON r.activity_check_id = c.id
             WHERE c.guild_id = $1 AND c.status = 'ACTIVE' AND c.end_time > NOW()
             GROUP BY c.id ORDER BY c.created_at DESC LIMIT 10`, [guildId]),
-          pool.query("SELECT user_id, issuer_id, infraction_type, reason, created_at FROM staff_infractions WHERE guild_id = $1 ORDER BY created_at DESC LIMIT 10", [guildId]),
-          pool.query("SELECT user_id, issuer_id, role_id, reason, created_at FROM staff_promotions WHERE guild_id = $1 ORDER BY created_at DESC LIMIT 10", [guildId]),
+          pool.query<Row>("SELECT user_id, issuer_id, infraction_type, reason, created_at FROM staff_infractions WHERE guild_id = $1 ORDER BY created_at DESC LIMIT 10", [guildId]),
+          pool.query<Row>("SELECT user_id, issuer_id, role_id, reason, created_at FROM staff_promotions WHERE guild_id = $1 ORDER BY created_at DESC LIMIT 10", [guildId]),
         ]);
-        const config = settings.rows[0] || {};
+        const config: Row = settings.rows[0] || {};
         const pointsList = leaderboard.rows.map((row) =>
           `<p class="item"><strong>${escapeHtml(row.points)} points</strong> · ${escapeHtml(row.user_id)}</p>`
         ).join("") || "<p class=\"muted\">No points awarded yet.</p>";
@@ -286,11 +341,11 @@ function mountDashboard(app, client, pool) {
           `<h2>Recent promotions</h2>${promotionList}`;
       } else if (section === "protection") {
         const [settings, history, actions] = await Promise.all([
-          pool.query("SELECT ping_protection_enabled, ping_protected_users, ping_protected_roles, ping_ignored_users, ping_ignored_roles, ping_ignored_channels, ping_max_mentions, ping_moderation_rules, ping_moderation_window_hours, ping_history_retention_days, ping_retain_leaver_history, log_channel_id FROM guild_settings WHERE guild_id = $1", [guildId]),
-          pool.query("SELECT actor_id, target_id, channel_id, created_at FROM ping_history WHERE guild_id = $1 ORDER BY created_at DESC LIMIT 20", [guildId]),
-          pool.query("SELECT actor_id, target_id, details, created_at FROM audit_logs WHERE guild_id = $1 AND event_type = 'ping_moderation_action' ORDER BY created_at DESC, id DESC LIMIT 20", [guildId]),
+          pool.query<Row>("SELECT ping_protection_enabled, ping_protected_users, ping_protected_roles, ping_ignored_users, ping_ignored_roles, ping_ignored_channels, ping_max_mentions, ping_moderation_rules, ping_moderation_window_hours, ping_history_retention_days, ping_retain_leaver_history, log_channel_id FROM guild_settings WHERE guild_id = $1", [guildId]),
+          pool.query<Row>("SELECT actor_id, target_id, channel_id, created_at FROM ping_history WHERE guild_id = $1 ORDER BY created_at DESC LIMIT 20", [guildId]),
+          pool.query<Row>("SELECT actor_id, target_id, details, created_at FROM audit_logs WHERE guild_id = $1 AND event_type = 'ping_moderation_action' ORDER BY created_at DESC, id DESC LIMIT 20", [guildId]),
         ]);
-        const config = settings.rows[0] || {};
+        const config: Row = settings.rows[0] || {};
         const rules = Array.isArray(config.ping_moderation_rules) ? config.ping_moderation_rules : [];
         const historyList = history.rows.map((item) =>
           `<p class="item">${escapeHtml(item.actor_id)} pinged ${escapeHtml(item.target_id)} · ${escapeHtml(formatDate(item.created_at))}</p>`
@@ -305,7 +360,7 @@ function mountDashboard(app, client, pool) {
           `<h2>Recent protected pings</h2>${historyList}` +
           `<h2>Recent moderation actions</h2>${actionList}`;
       } else if (section === "logs") {
-        const result = await pool.query(
+        const result = await pool.query<Row>(
           "SELECT event_type, actor_id, target_id, channel_id, details, created_at FROM audit_logs WHERE guild_id = $1 ORDER BY created_at DESC, id DESC LIMIT 200",
           [guildId]
         );
@@ -315,13 +370,11 @@ function mountDashboard(app, client, pool) {
       } else if (section === "casino") {
         rows = '<p>Coinflip, slots, and blackjack use the bot\'s existing PostgreSQL wallet through <code>/games gamble</code>. Wallet balances are user-wide, not scoped to one server; balances are not shown here.</p><p class="muted">Games: <code>/games gamble balance</code>, <code>/games gamble slots</code>, <code>/games gamble coinflip</code>, <code>/games gamble blackjack</code>, <code>/games duel</code>, <code>/games connect-four</code>.</p>';
       }
-      return sendHtml(res, 200, page(`${guild.name} · ${section}`,
+      sendHtml(res, 200, page(`${guild.name} · ${section}`,
         `<h1>${escapeHtml(guild.name)}</h1><nav class="pills">${links}</nav><section class="section">${rows}</section>`));
     } catch (error) {
-      console.error("[dashboard] page query failed:", error.message);
-      return sendHtml(res, 500, page("Error", `<h1>${escapeHtml(guild.name)}</h1><p class="error">Dashboard data could not be loaded.</p>`));
+      console.error("[dashboard] page query failed:", error instanceof Error ? error.message : String(error));
+      sendHtml(res, 500, page("Error", `<h1>${escapeHtml(guild.name)}</h1><p class="error">Dashboard data could not be loaded.</p>`));
     }
   });
 }
-
-module.exports = { mountDashboard };

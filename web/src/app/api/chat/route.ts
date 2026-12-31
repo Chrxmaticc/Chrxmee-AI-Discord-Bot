@@ -12,7 +12,7 @@ export async function POST(req: Request) {
   const text = String(prompt || "").trim();
   if (!text) return bad("empty prompt");
   if (text.length > 8000) return bad("prompt too long (8000 max)");
-  let id = botId || (await getSetting("activeBot", ""));
+  const id = botId || (await getSetting("activeBot", ""));
   if (!id) return bad("no bot selected — make one first", 404);
   try {
     const r = await runBot(id, text, { modeOverride: (mode || undefined) as any, modelOverride: (model || undefined) as any });

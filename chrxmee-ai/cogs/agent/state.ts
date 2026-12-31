@@ -1,14 +1,16 @@
-// cogs/agent/state.js — per-server agent config, access checks and undo stack.
+// cogs/agent/state.ts — per-server agent config, access checks and undo stack.
 // Everything is stored in client.memory (Postgres-backed bot_state) so it survives restarts.
 
-const { PermissionFlagsBits } = require("discord.js");
+import { PermissionFlagsBits } from "discord.js";
+import type { Guild, GuildMember } from "discord.js";
+import type { AgentClient, AgentConfig, AgentRun, AgentRunInput } from "./types";
 
-const UNDO_CAP = 12;
+export const UNDO_CAP = 12;
 
-const cfgKey = (guildId) => `agent_cfg_${guildId}`;
-const undoKey = (guildId) => `agent_undo_${guildId}`;
+const cfgKey = (guildId: string): string => `agent_cfg_${guildId}`;
+const undoKey = (guildId: string): string => `agent_undo_${guildId}`;
 
-function defaultConfig() {
+export function defaultConfig(): AgentConfig {
   return {
     verified: false,
     enabled: false,
@@ -19,27 +21,27 @@ function defaultConfig() {
   };
 }
 
-function getConfig(client, guildId) {
+export function getConfig(client: AgentClient, guildId: string): AgentConfig {
   const raw = client.memory?.get(cfgKey(guildId));
-  return { ...defaultConfig(), ...(raw && typeof raw === "object" ? raw : {}) };
+  return { ...defaultConfig(), ...(raw && typeof raw === "object" ? (raw as Partial<AgentConfig>) : {}) };
 }
 
-function setConfig(client, guildId, patch = {}) {
-  const next = { ...getConfig(client, guildId), ...patch, updatedAt: Date.now() };
+export function setConfig(client: AgentClient, guildId: string, patch: Partial<AgentConfig> = {}): AgentConfig {
+  const next: AgentConfig = { ...getConfig(client, guildId), ...patch, updatedAt: Date.now() };
   if (client.memory) client.memory.set(cfgKey(guildId), next);
   return next;
 }
 
-function getRuns(client, guildId) {
+export function getRuns(client: AgentClient, guildId: string): AgentRun[] {
   const raw = client.memory?.get(undoKey(guildId));
-  return Array.isArray(raw) ? raw : [];
+  return Array.isArray(raw) ? (raw as AgentRun[]) : [];
 }
 
-function pendingRuns(client, guildId) {
-  return getRuns(client, guildId).filter(r => !r.undone && Array.isArray(r.undo) && r.undo.length);
+export function pendingRuns(client: AgentClient, guildId: string): AgentRun[] {
+  return getRuns(client, guildId).filter((r) => !r.undone && Array.isArray(r.undo) && r.undo.length);
 }
 
-function pushRun(client, guildId, run) {
+export function pushRun(client: AgentClient, guildId: string, run: AgentRunInput): AgentRun | null {
   if (!client.memory) return null;
   const stack = getRuns(client, guildId);
   const entry = {
@@ -47,14 +49,14 @@ function pushRun(client, guildId, run) {
     at: Date.now(),
     undone: false,
     ...run,
-  };
+  } as AgentRun;
   stack.push(entry);
   while (stack.length > UNDO_CAP) stack.shift();
   client.memory.set(undoKey(guildId), stack);
   return entry;
 }
 
-function lastRun(client, guildId) {
+export function lastRun(client: AgentClient, guildId: string): AgentRun | null {
   const stack = getRuns(client, guildId);
   for (let i = stack.length - 1; i >= 0; i--) {
     const r = stack[i];
@@ -63,9 +65,9 @@ function lastRun(client, guildId) {
   return null;
 }
 
-function markUndone(client, guildId, runId) {
+export function markUndone(client: AgentClient, guildId: string, runId: string): void {
   const stack = getRuns(client, guildId);
-  const run = stack.find(r => r.id === runId);
+  const run = stack.find((r) => r.id === runId);
   if (run) {
     run.undone = true;
     run.undoneAt = Date.now();
@@ -75,8 +77,8 @@ function markUndone(client, guildId, runId) {
 
 /* ── owner + access helpers ── */
 
-function ownerIds() {
-  const ids = new Set();
+export function ownerIds(): string[] {
+  const ids = new Set<string>();
   const raw = [
     process.env.OWNER_ID,
     process.env.OWNER_ID2,
@@ -88,11 +90,11 @@ function ownerIds() {
   return [...ids];
 }
 
-function isBotOwner(userId) {
+export function isBotOwner(userId: unknown): boolean {
   return ownerIds().includes(String(userId));
 }
 
-function canVerify(member, guild) {
+export function canVerify(member: GuildMember | null | undefined, guild: Guild | null | undefined): boolean {
   if (!member || !guild) return false;
   if (isBotOwner(member.id)) return true;
   if (member.id === guild.ownerId) return true;
@@ -106,27 +108,15 @@ function canVerify(member, guild) {
   }
 }
 
-function canUseAgent(member, guild, cfg) {
+export function canUseAgent(
+  member: GuildMember | null | undefined,
+  guild: Guild | null | undefined,
+  cfg?: AgentConfig | null
+): boolean {
   if (!member || !guild) return false;
   if (canVerify(member, guild)) return true;
   if (cfg?.enabled && Array.isArray(cfg.roles)) {
-    return cfg.roles.some(roleId => member.roles?.cache?.has(roleId));
+    return cfg.roles.some((roleId) => member.roles?.cache?.has(roleId));
   }
   return false;
 }
-
-module.exports = {
-  UNDO_CAP,
-  defaultConfig,
-  getConfig,
-  setConfig,
-  getRuns,
-  pendingRuns,
-  pushRun,
-  lastRun,
-  markUndone,
-  ownerIds,
-  isBotOwner,
-  canVerify,
-  canUseAgent,
-};

@@ -20,6 +20,7 @@ const PRICES = {
 };
 
 const YOUR_GUILD_ID = '1463346110566502443';   // Official server where purchases happen
+const PREMIUM_ROLE_ID = process.env.PREMIUM_ROLE_ID || null; // Optional role granted with premium
 
 module.exports = {
   data: new SlashCommandBuilder()

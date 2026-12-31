@@ -1,0 +1,8 @@
+packages:
+  - chrxmee-ai
+  - web
+
+allowBuilds:
+  "@discordjs/opus": false
+  esbuild: true
+  ffmpeg-static: true
