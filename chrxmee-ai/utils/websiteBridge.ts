@@ -1,22 +1,99 @@
-// websiteBridge.js — lets the Chromed website look at and manage Discord servers through the bot.
+// websiteBridge.ts — lets the Chromed website look at and manage Discord servers through the bot.
 // Only requests that carry the shared DISCORD_BRIDGE_SECRET (header x-chromed-secret) are accepted.
 // The website sends the linked Discord account id as "actor". Read actions need that account to be
 // a member of the server. Server changes need the Administrator permission (or server ownership).
 
-const crypto = require("node:crypto");
-const express = require("express");
-const { ChannelType, PermissionFlagsBits } = require("discord.js");
-const { stripMassPings, NO_MENTIONS } = require("./mentions");
-const agentTools = require("../cogs/agent/tools");
+import crypto from "node:crypto";
+import express from "express";
+import type { Express, Request } from "express";
+import { ChannelType, PermissionFlagsBits } from "discord.js";
+import type { Client, Guild, GuildMember, Invite, User } from "discord.js";
+import { stripMassPings, NO_MENTIONS } from "./mentions";
 
-class BridgeError extends Error {
-  constructor(code, message) {
+interface AgentToolResult {
+  ok: boolean;
+  error?: string;
+  summary?: string;
+  result?: string;
+}
+
+interface AgentToolsModule {
+  TOOL_HANDLERS: Record<string, unknown>;
+  runTool: (name: string, args: Record<string, unknown>, ctx: { guild: Guild }) => Promise<AgentToolResult>;
+  resolveGuildChannel: (guild: Guild, ref: unknown) => Promise<ReadableChannel | null>;
+}
+
+const agentTools = require("../cogs/agent/tools") as AgentToolsModule;
+
+interface ChannelLike {
+  id: string;
+  name: string;
+  type: ChannelType;
+  parent?: { name?: string } | null;
+  topic?: string | null;
+  nsfw?: boolean;
+  rawPosition?: number;
+  position?: number;
+  isThread?: () => boolean;
+}
+
+interface ReadableMessage {
+  author?: { username?: string; bot?: boolean } | null;
+  content?: string | null;
+  createdTimestamp: number;
+}
+
+interface ReadableChannel {
+  id: string;
+  name: string;
+  messages?: {
+    fetch(options: { limit: number }): Promise<{ values(): IterableIterator<ReadableMessage> }>;
+  };
+}
+
+export interface BridgePayload {
+  action?: string;
+  actor?: string;
+  invite?: unknown;
+  server?: string;
+  guild_id?: string;
+  target?: unknown;
+  message?: unknown;
+  channel?: unknown;
+  query?: unknown;
+  limit?: unknown;
+  args?: Record<string, unknown>;
+  [key: string]: unknown;
+}
+
+interface ActorInfo {
+  member: boolean;
+  admin: boolean;
+  owner: boolean;
+}
+
+interface InviteGuildSummary {
+  id?: string;
+  name?: string;
+  memberCount?: number | null;
+}
+
+interface ResolvedGuild {
+  guild: Guild | null;
+  invite: Invite | null;
+  inviteGuild: InviteGuildSummary | null;
+}
+
+export class BridgeError extends Error {
+  code: string;
+
+  constructor(code: string, message: string) {
     super(message);
     this.code = code;
   }
 }
 
-const CHANNEL_LABEL = {
+const CHANNEL_LABEL: Record<number, string> = {
   [ChannelType.GuildText]: "text",
   [ChannelType.GuildVoice]: "voice",
   [ChannelType.GuildCategory]: "category",
@@ -25,13 +102,14 @@ const CHANNEL_LABEL = {
   [ChannelType.GuildForum]: "forum",
 };
 
-function cleanError(err) {
-  let msg = String(err?.message || err || "unknown error");
+function cleanError(err: unknown): string {
+  const message = err instanceof Error ? err.message : (err as { message?: unknown } | null | undefined)?.message;
+  let msg = String(message || err || "unknown error");
   if (/Missing Permissions/i.test(msg)) msg = "discord said: missing permissions — check the bot's role permissions and role position";
   return msg.slice(0, 240);
 }
 
-function secretMatches(req) {
+function secretMatches(req: Request): boolean {
   const want = String(process.env.DISCORD_BRIDGE_SECRET || "");
   if (!want) return false;
   const got = String(req.headers["x-chromed-secret"] || "");
@@ -40,7 +118,15 @@ function secretMatches(req) {
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
-function parseInviteCode(raw) {
+function fetchInviteWithCounts(client: Client, code: string): Promise<Invite> {
+  const fetchInvite = client.fetchInvite as unknown as (
+    invite: string,
+    options?: { withCounts?: boolean }
+  ) => Promise<Invite>;
+  return fetchInvite(code, { withCounts: true });
+}
+
+export function parseInviteCode(raw: unknown): string {
   const s = String(raw || "").trim();
   if (!s) return "";
   const m = s.match(/(?:discord\.gg|discord(?:app)?\.com\/invite)\/([A-Za-z0-9-]+)/i);
@@ -49,7 +135,7 @@ function parseInviteCode(raw) {
   return "";
 }
 
-function botInviteUrl(client, guildId) {
+function botInviteUrl(client: Client, guildId?: string | null): string {
   const id = client.user?.id;
   if (!id) return "";
   const p = new URLSearchParams({ client_id: id, permissions: "8", scope: "bot applications.commands" });
@@ -60,9 +146,9 @@ function botInviteUrl(client, guildId) {
   return `https://discord.com/oauth2/authorize?${p.toString()}`;
 }
 
-async function ensureReady(guild, client) {
+async function ensureReady(guild: Guild, client: Client): Promise<void> {
   try {
-    if (!guild.members?.me) await guild.members.fetch(client.user.id);
+    if (!guild.members?.me && client.user) await guild.members.fetch(client.user.id);
   } catch {}
   try {
     if (!guild.channels.cache.size) await guild.channels.fetch();
@@ -72,7 +158,7 @@ async function ensureReady(guild, client) {
   } catch {}
 }
 
-async function actorInfo(client, guild, actorId) {
+async function actorInfo(client: Client, guild: Guild, actorId: string): Promise<ActorInfo> {
   if (!/^\d{5,25}$/.test(String(actorId || ""))) return { member: false, admin: false, owner: false };
   const member = await guild.members.fetch(actorId).catch(() => null);
   if (!member) return { member: false, admin: false, owner: false };
@@ -82,14 +168,14 @@ async function actorInfo(client, guild, actorId) {
 }
 
 /** Find the guild the request is about, from an invite link, a guild id, or a server name. */
-async function resolveGuild(client, payload) {
+async function resolveGuild(client: Client, payload: BridgePayload): Promise<ResolvedGuild> {
   const inviteCode = parseInviteCode(payload.invite);
   if (inviteCode) {
-    const invite = await client.fetchInvite(inviteCode, { withCounts: true }).catch((err) => {
+    const invite = await fetchInviteWithCounts(client, inviteCode).catch((err) => {
       throw new BridgeError("bad_invite", `that invite is not valid or it expired (${cleanError(err)})`);
     });
     const inviteGuild = invite.guild || null;
-    let guild = null;
+    let guild: Guild | null = null;
     if (inviteGuild?.id) {
       guild = client.guilds.cache.get(inviteGuild.id) || (await client.guilds.fetch(inviteGuild.id).catch(() => null));
     }
@@ -111,7 +197,7 @@ async function resolveGuild(client, payload) {
   throw new BridgeError("server_not_found", `i couldn't find a server called "${raw}" that the bot is in. share an invite link instead.`);
 }
 
-function serverSummary(guild) {
+function serverSummary(guild: Guild) {
   return {
     id: guild.id,
     name: guild.name,
@@ -122,8 +208,9 @@ function serverSummary(guild) {
   };
 }
 
-function listChannels(guild) {
-  return [...guild.channels.cache.values()]
+function listChannels(guild: Guild) {
+  const channels = [...guild.channels.cache.values()] as unknown as ChannelLike[];
+  return channels
     .filter((ch) => ch && typeof ch.isThread === "function" && !ch.isThread() && ch.type !== ChannelType.GuildDirectory)
     .sort((a, b) => (a.rawPosition ?? a.position ?? 0) - (b.rawPosition ?? b.position ?? 0))
     .slice(0, 150)
@@ -137,7 +224,7 @@ function listChannels(guild) {
     }));
 }
 
-function listRoles(guild) {
+function listRoles(guild: Guild) {
   return [...guild.roles.cache.values()]
     .filter((r) => r && r.id !== guild.id)
     .sort((a, b) => b.position - a.position)
@@ -154,9 +241,9 @@ function listRoles(guild) {
     }));
 }
 
-async function listMembers(guild, query, limit) {
+async function listMembers(guild: Guild, query: unknown, limit: number) {
   const q = String(query || "").trim();
-  let members = [];
+  let members: GuildMember[] = [];
   if (q) {
     const found = await guild.members.fetch({ query: q, limit }).catch(() => null);
     if (found) members = [...found.values()];
@@ -180,11 +267,14 @@ async function listMembers(guild, query, limit) {
   }));
 }
 
-async function readMessages(guild, channelRef, limit) {
+async function readMessages(guild: Guild, channelRef: unknown, limit: number) {
   if (!channelRef) throw new BridgeError("no_channel", "say which channel to read.");
   const ch = await agentTools.resolveGuildChannel(guild, channelRef);
-  if (!ch || typeof ch.messages?.fetch !== "function") throw new BridgeError("not_text_channel", `#${ch?.name || channelRef} is not a text channel i can read.`);
-  const msgs = await ch.messages.fetch({ limit }).catch((err) => {
+  const messages = ch?.messages;
+  if (!ch || !messages || typeof messages.fetch !== "function") {
+    throw new BridgeError("not_text_channel", `#${ch?.name || channelRef} is not a text channel i can read.`);
+  }
+  const msgs = await messages.fetch({ limit }).catch((err: unknown) => {
     throw new BridgeError("cannot_read", `i can't read #${ch.name}: ${cleanError(err)}`);
   });
   return {
@@ -201,7 +291,7 @@ async function readMessages(guild, channelRef, limit) {
 }
 
 /** Work out who to DM: "me" = the linked user, or an id, mention, or username in a shared server. */
-async function resolveDmUser(client, actorId, targetRaw) {
+async function resolveDmUser(client: Client, actorId: string, targetRaw: unknown): Promise<User> {
   const raw = String(targetRaw ?? "me").trim();
   if (!raw || /^(me|myself|self|the user|user|owner)$/i.test(raw)) return client.users.fetch(actorId);
   const mention = raw.match(/^<@!?(\d+)>$/);
@@ -215,7 +305,7 @@ async function resolveDmUser(client, actorId, targetRaw) {
     const actor = guild.members.cache.get(actorId) || (await guild.members.fetch(actorId).catch(() => null));
     if (!actor) continue;
     const found = await guild.members.fetch({ query: needle, limit: 5 }).catch(() => null);
-    const list = found ? [...found.values()] : [];
+    const list: GuildMember[] = found ? [...found.values()] : [];
     const hit =
       list.find((m) => (m.user?.username || "").toLowerCase() === needle) ||
       list.find((m) => (m.displayName || "").toLowerCase() === needle) ||
@@ -226,7 +316,7 @@ async function resolveDmUser(client, actorId, targetRaw) {
   throw new BridgeError("user_not_found", `i couldn't find a discord user called "${raw}" in your servers.`);
 }
 
-async function sendDm(client, actorId, targetRaw, message) {
+async function sendDm(client: Client, actorId: string, targetRaw: unknown, message: unknown) {
   const text = stripMassPings(String(message || "").trim()).slice(0, 1900);
   if (!text) throw new BridgeError("empty_message", "write the message text first.");
   const user = await resolveDmUser(client, actorId, targetRaw);
@@ -243,10 +333,17 @@ async function sendDm(client, actorId, targetRaw, message) {
   }
 }
 
-async function myServers(client, actorId) {
+interface ServerRow {
+  id: string;
+  name: string;
+  members: number | null;
+  admin: boolean;
+}
+
+async function myServers(client: Client, actorId: string): Promise<ServerRow[]> {
   const guilds = [...client.guilds.cache.values()].slice(0, 50);
   const rows = await Promise.all(
-    guilds.map(async (guild) => {
+    guilds.map(async (guild): Promise<ServerRow | null> => {
       const member = guild.members.cache.get(actorId) || (await guild.members.fetch(actorId).catch(() => null));
       if (!member) return null;
       return {
@@ -257,23 +354,24 @@ async function myServers(client, actorId) {
       };
     })
   );
-  return rows.filter(Boolean).slice(0, 40);
+  return rows.filter((row): row is ServerRow => row !== null).slice(0, 40);
 }
 
-async function handleBridge(client, payload) {
+export async function handleBridge(client: Client, payload: BridgePayload): Promise<Record<string, any>> {
   const action = String(payload.action || "").trim();
   const actor = String(payload.actor || "").trim();
   if (!action) throw new BridgeError("no_action", "missing action");
-  if (!client.user) throw new BridgeError("bot_offline", "the bot is still starting up.");
+  const botUser = client.user;
+  if (!botUser) throw new BridgeError("bot_offline", "the bot is still starting up.");
 
   if (action === "ping") {
     return {
       ok: true,
       bot: {
-        id: client.user.id,
-        username: client.user.username,
-        name: client.user.globalName || client.user.username,
-        avatar: client.user.displayAvatarURL ? client.user.displayAvatarURL({ size: 128 }) : null,
+        id: botUser.id,
+        username: botUser.username,
+        name: botUser.globalName || botUser.username,
+        avatar: botUser.displayAvatarURL ? botUser.displayAvatarURL({ size: 128 }) : null,
       },
       servers: client.guilds.cache.size,
       invite_url: botInviteUrl(client),
@@ -288,11 +386,11 @@ async function handleBridge(client, payload) {
   if (action === "check") {
     // Look up an invite link (or server name). Works even when the bot is not in that server yet.
     const code = parseInviteCode(payload.invite);
-    let invite = null;
-    let inviteGuild = null;
-    let guild = null;
+    let invite: Invite | null = null;
+    let inviteGuild: InviteGuildSummary | null = null;
+    let guild: Guild | null = null;
     if (code) {
-      invite = await client.fetchInvite(code, { withCounts: true }).catch((err) => {
+      invite = await fetchInviteWithCounts(client, code).catch((err) => {
         throw new BridgeError("bad_invite", `that invite is not valid or it expired (${cleanError(err)})`);
       });
       inviteGuild = invite.guild || null;
@@ -376,30 +474,31 @@ async function handleBridge(client, payload) {
   throw new BridgeError("unknown_action", `unknown action "${action}"`);
 }
 
-function mountBridge(app, client) {
+export function mountBridge(app: Express, client: Client): void {
   app.post("/bridge", express.json({ limit: "128kb" }), async (req, res) => {
     if (!process.env.DISCORD_BRIDGE_SECRET) {
-      return res.status(503).json({
+      res.status(503).json({
         ok: false,
         error: "bridge_not_configured",
         message: "DISCORD_BRIDGE_SECRET is not set on the bot.",
       });
+      return;
     }
     if (!secretMatches(req)) {
-      return res.status(401).json({ ok: false, error: "bad_secret", message: "bridge secret does not match." });
+      res.status(401).json({ ok: false, error: "bad_secret", message: "bridge secret does not match." });
+      return;
     }
     try {
-      const out = await handleBridge(client, req.body && typeof req.body === "object" ? req.body : {});
-      return res.json(out && typeof out === "object" ? out : { ok: true, result: out });
+      const out = await handleBridge(client, req.body && typeof req.body === "object" ? (req.body as BridgePayload) : {});
+      res.json(out && typeof out === "object" ? out : { ok: true, result: out });
     } catch (err) {
       if (err instanceof BridgeError) {
-        return res.json({ ok: false, error: err.code, message: err.message });
+        res.json({ ok: false, error: err.code, message: err.message });
+        return;
       }
       console.error("[websiteBridge]", err);
-      return res.status(500).json({ ok: false, error: "bridge_error", message: cleanError(err) });
+      res.status(500).json({ ok: false, error: "bridge_error", message: cleanError(err) });
     }
   });
   console.log(`[websiteBridge] mounted ${process.env.DISCORD_BRIDGE_SECRET ? "with" : "WITHOUT"} DISCORD_BRIDGE_SECRET`);
 }
-
-module.exports = { mountBridge, handleBridge, parseInviteCode };

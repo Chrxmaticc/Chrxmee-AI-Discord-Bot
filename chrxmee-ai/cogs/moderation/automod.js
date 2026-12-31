@@ -55,6 +55,7 @@ function checkLinks(content, whitelist) {
 }
 
 function checkZalgo(content) {
+  // eslint-disable-next-line no-misleading-character-class -- intentionally matches individual combining marks
   const combining = content.match(/[\u0300-\u036f\u1ab0-\u1aff\u1dc0-\u1dff\u20d0-\u20ff\ufe20-\ufe2f]/g);
   return combining && combining.length > 10;
 }

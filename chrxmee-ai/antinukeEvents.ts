@@ -1,12 +1,38 @@
-// antinukeEvents.js
+// antinukeEvents.ts
 // thin wrapper — actual logic lives in cogs/antinuke/.
 // kept at root so existing index.js requires don't break.
 
-const { handlers } = require("./cogs/antinuke");
-const { AuditLogEvent } = require("discord.js");
-const protectionStore = require("./cogs/protection/store");
+import { AuditLogEvent } from "discord.js";
+import type { Client, Guild } from "discord.js";
 
-const MODERATION_ACTIONS = new Map([
+interface AntinukeHandlersModule {
+  handlers: {
+    install(client: Client): void;
+  };
+}
+
+interface GuildSettings {
+  staff_role_id?: string | null;
+  points_per_mod?: number | null;
+}
+
+interface ProtectionStoreModule {
+  getGuildSettings(guildId: string): Promise<GuildSettings | null>;
+  logProtection(
+    client: Client,
+    guild: Guild,
+    action: string,
+    details: { actorId: string | null; targetId: string | null; details: string }
+  ): Promise<unknown>;
+  addStaffPoints(guildId: string, actorId: string, points: number): Promise<unknown>;
+}
+
+const { handlers } = require("./cogs/antinuke") as AntinukeHandlersModule;
+const protectionStore = require("./cogs/protection/store") as ProtectionStoreModule;
+
+type BotClient = Client & { pool?: unknown };
+
+const MODERATION_ACTIONS = new Map<AuditLogEvent, [string, string]>([
   [AuditLogEvent.MemberBanAdd, ["ban", "User banned"]],
   [AuditLogEvent.MemberBanRemove, ["unban", "User unbanned"]],
   [AuditLogEvent.MemberKick, ["kick", "Member kicked"]],
@@ -14,7 +40,7 @@ const MODERATION_ACTIONS = new Map([
   [AuditLogEvent.RoleDelete, ["role_delete", "Role deleted"]],
 ]);
 
-function setupAntinukeEvents(client) {
+export function setupAntinukeEvents(client: BotClient): void {
   handlers.install(client);
   client.on("guildAuditLogEntryCreate", async (entry, guild) => {
     try {
@@ -26,8 +52,10 @@ function setupAntinukeEvents(client) {
       }
       if (!action) return;
 
-      const targetId = entry.targetId || entry.target?.id || null;
-      const actorId = entry.executorId || entry.executor?.id || null;
+      const target = entry.target as { id?: string } | null | undefined;
+      const executor = entry.executor as { id?: string } | null | undefined;
+      const targetId = entry.targetId || target?.id || null;
+      const actorId = entry.executorId || executor?.id || null;
       const settings = await protectionStore.getGuildSettings(guild.id);
       await protectionStore.logProtection(client, guild, action[0], {
         actorId,
@@ -46,9 +74,7 @@ function setupAntinukeEvents(client) {
         }
       }
     } catch (error) {
-      console.error("[protection] audit log handling failed:", error.message);
+      console.error("[protection] audit log handling failed:", error instanceof Error ? error.message : String(error));
     }
   });
 }
-
-module.exports = { setupAntinukeEvents };

@@ -1,33 +1,78 @@
-// cogs/agent/runner.js — model + tool loop, live final reply, plus undo.
+// cogs/agent/runner.ts — model + tool loop, live final reply, plus undo.
 
-const { agentChat } = require("./llm");
+import { agentChat } from "./llm";
+import type { Guild, GuildMember } from "discord.js";
+import type {
+  AgentChatMessage,
+  AgentClient,
+  AgentProgress,
+  AgentRun,
+  AgentRunResult,
+  AgentToolDef,
+  AgentToolOutcome,
+  AgentUndoAction,
+} from "./types";
+
+interface AgentToolsModule {
+  AGENT_TOOLS: AgentToolDef[];
+  runTool: (
+    name: string,
+    args: Record<string, unknown>,
+    ctx: { guild: Guild; member: GuildMember }
+  ) => Promise<AgentToolOutcome>;
+  undoAction: (guild: Guild, action: AgentUndoAction) => Promise<{ ok: boolean; summary?: string }>;
+  buildAgentSystemPrompt: (
+    guild: Guild,
+    member: GuildMember,
+    options: { verified: boolean; basicPrompt: string }
+  ) => string;
+  buildAgentPersonaPrompt: () => string;
+}
+
 const {
   AGENT_TOOLS,
   runTool,
   undoAction,
   buildAgentSystemPrompt,
   buildAgentPersonaPrompt,
-} = require("./tools");
+} = require("./tools") as AgentToolsModule;
 
-const MAX_ROUNDS = 6;
-const MAX_TOOL_CALLS = 24;
+export const MAX_ROUNDS = 6;
+export const MAX_TOOL_CALLS = 24;
 
 /* natural-language undo: "undo what I said" — shared by /agent ai and chat pings */
-const UNDO_RE = /^\s*(?:yo\s+)?(?:chromed[,\s]+)?(?:please\s+)?(?:undo|revert|roll\s*back)(?:\s+(?:what\s+i\s+(?:said|did|asked)|that|it|this|everything|the\s+last(?:\s+(?:change|fix|thing|one|edit))?|last(?:\s+(?:change|fix|thing|one|edit))?|my\s+last\s+\w+))?(?:\s+please)?[\s.!,]*$/i;
+export const UNDO_RE = /^\s*(?:yo\s+)?(?:chromed[,\s]+)?(?:please\s+)?(?:undo|revert|roll\s*back)(?:\s+(?:what\s+i\s+(?:said|did|asked)|that|it|this|everything|the\s+last(?:\s+(?:change|fix|thing|one|edit))?|last(?:\s+(?:change|fix|thing|one|edit))?|my\s+last\s+\w+))?(?:\s+please)?[\s.!,]*$/i;
+
+type CallAI = (
+  model: string,
+  messages: AgentChatMessage[],
+  temperature?: number,
+  maxTokens?: number
+) => Promise<string>;
 
 /* loaded lazily so events/messageCreate.js can lazy-require this file without a cycle */
-function getCallAI() {
+function getCallAI(): CallAI | null {
   try {
-    return require("../../events/messageCreate").callAI || null;
+    const mc = require("../../events/messageCreate") as { callAI?: CallAI };
+    return mc.callAI || null;
   } catch {
     return null;
   }
 }
 
 /* chromed's full basic prompt (same one the normal /ai chat uses) */
-function getBasicPrompt() {
+function getBasicPrompt(): string {
   try {
-    const mc = require("../../events/messageCreate");
+    const mc = require("../../events/messageCreate") as {
+      buildSystemPrompt?: (
+        mode: string,
+        style: string,
+        a: string,
+        b: string,
+        c: boolean,
+        d: unknown
+      ) => string;
+    };
     if (typeof mc.buildSystemPrompt === "function") {
       return mc.buildSystemPrompt("agent", "unfiltered", "", "", false, null);
     }
@@ -35,12 +80,19 @@ function getBasicPrompt() {
   return "";
 }
 
-function doneLine(actions) {
+function doneLine(actions: string[]): string {
   return `done — ${actions.slice(0, 8).join("; ")}${actions.length > 8 ? ` (+${actions.length - 8} more)` : ""}`;
 }
 
+interface LiveReplyOptions {
+  prompt?: unknown;
+  actions: string[];
+  results?: string[];
+  notes?: string[];
+}
+
 /* live AI final reply: same chromed persona, generated from what actually happened */
-async function writeLiveReply({ prompt, actions, results = [], notes = [] }) {
+export async function writeLiveReply({ prompt, actions, results = [], notes = [] }: LiveReplyOptions): Promise<string> {
   const callAI = getCallAI();
   if (!callAI || !actions.length) return "";
   try {
@@ -69,25 +121,39 @@ async function writeLiveReply({ prompt, actions, results = [], notes = [] }) {
   }
 }
 
-async function runAgent({ guild, member, prompt, verified = false, onProgress }) {
+export interface RunAgentOptions {
+  guild: Guild;
+  member: GuildMember;
+  prompt: unknown;
+  verified?: boolean;
+  onProgress?: (progress: AgentProgress) => void;
+}
+
+export async function runAgent({
+  guild,
+  member,
+  prompt,
+  verified = false,
+  onProgress,
+}: RunAgentOptions): Promise<AgentRunResult> {
   const cleanPrompt = String(prompt || "").slice(0, 1500);
   const system = buildAgentSystemPrompt(guild, member, {
     verified: Boolean(verified),
     basicPrompt: getBasicPrompt(),
   });
-  const messages = [
+  const messages: AgentChatMessage[] = [
     { role: "system", content: system },
     { role: "user", content: cleanPrompt },
   ];
 
-  const actions = [];
-  const undo = [];
-  const results = [];
+  const actions: string[] = [];
+  const undo: AgentUndoAction[] = [];
+  const results: string[] = [];
   let finalText = "";
   let toolCallsUsed = 0;
-  let modelError = null;
+  let modelError: unknown = null;
 
-  const emit = () => {
+  const emit = (): void => {
     if (typeof onProgress !== "function") return;
     try {
       onProgress({ actions: [...actions], results: [...results], undoCount: undo.length });
@@ -107,8 +173,8 @@ async function runAgent({ guild, member, prompt, verified = false, onProgress })
       messages.push({ role: "assistant", content: res.content || null, tool_calls: res.toolCalls });
       for (const tc of res.toolCalls.slice(0, 5)) {
         const name = tc.function?.name;
-        let args = {};
-        try { args = JSON.parse(tc.function?.arguments || "{}"); } catch {}
+        let args: Record<string, unknown> = {};
+        try { args = JSON.parse(tc.function?.arguments || "{}") as Record<string, unknown>; } catch {}
         if (!name) continue;
 
         if (toolCallsUsed >= MAX_TOOL_CALLS) {
@@ -125,7 +191,7 @@ async function runAgent({ guild, member, prompt, verified = false, onProgress })
         if (out.ok) {
           if (out.summary) actions.push(out.summary);
           if (out.undo?.length) undo.push(...out.undo);
-          results.push(out.summary || out.result);
+          results.push(out.summary || out.result || "");
         } else {
           results.push(`failed ${name}: ${out.error}`);
         }
@@ -149,7 +215,7 @@ async function runAgent({ guild, member, prompt, verified = false, onProgress })
 
   /* the model ran tools but never wrote a final message: let the live ai say it in chromed's voice */
   if (!finalText && actions.length) {
-    const notes = results.filter(r => String(r).startsWith("failed "));
+    const notes = results.filter((r) => String(r).startsWith("failed "));
     finalText = await writeLiveReply({ prompt: cleanPrompt, actions, results, notes });
     if (!finalText) finalText = doneLine(actions);
   }
@@ -207,17 +273,51 @@ async function runAgent({ guild, member, prompt, verified = false, onProgress })
 /* rough check: does the prompt ask for a server change? */
 const CHANGE_RE = /\b(change|rename|create|make|add|delete|remove|set|move|edit|update|give|take|assign|kick|ban|unban|timeout|mute|unmute|nickname|purge|clear|lock|unlock|hide|show|invite|slowmode|nsfw|allow|deny|disable|enable|turn|put|switch|revert|undo|reset|wipe|fix|organize|reorganize|setup|archive|unarchive|pin|unpin|restrict|permit|grant|revoke|sort|reorder|swap|bump|bring|under|below|above|higher|lower|position)\b/i;
 
-function looksLikeChangeRequest(prompt) {
+export function looksLikeChangeRequest(prompt: unknown): boolean {
   return CHANGE_RE.test(String(prompt || ""));
 }
 
+interface FallbackPlanOptions {
+  system?: unknown;
+  prompt?: unknown;
+  guild?: Guild;
+  member?: GuildMember;
+  onProgress?: (progress: AgentProgress) => void;
+}
+
+interface FallbackPlanResult {
+  text: string;
+  actions: string[];
+  undo: AgentUndoAction[];
+  results: string[];
+  notes: string[];
+}
+
+interface PlanAction {
+  tool?: string;
+  name?: string;
+  args?: Record<string, unknown>;
+  arguments?: Record<string, unknown>;
+}
+
+interface PlanShape {
+  actions?: PlanAction[];
+  reply?: unknown;
+}
+
 /* fallback when providers reject the native tool schema: ask for a json plan instead */
-async function fallbackPlan({ system, prompt, guild, member, onProgress } = {}) {
+async function fallbackPlan({
+  system,
+  prompt,
+  guild,
+  member,
+  onProgress,
+}: FallbackPlanOptions = {}): Promise<FallbackPlanResult> {
   const callAI = getCallAI();
   if (!callAI) return { text: "", actions: [], undo: [], results: [], notes: [] };
 
-  const toolList = AGENT_TOOLS.map(t => {
-    const props = Object.keys(t.function.parameters.properties || {}).join(", ");
+  const toolList = AGENT_TOOLS.map((t) => {
+    const props = Object.keys(t.function.parameters?.properties || {}).join(", ");
     return `- ${t.function.name}(${props})`;
   }).join("\n");
 
@@ -246,28 +346,29 @@ async function fallbackPlan({ system, prompt, guild, member, onProgress } = {}) 
   }
 
   const match = String(raw || "").match(/\{[\s\S]*\}/);
-  let plan = null;
+  let plan: unknown = null;
   if (match) {
     try { plan = JSON.parse(match[0]); } catch {}
   }
   if (!plan || typeof plan !== "object") {
     return { text: String(raw || "").trim(), actions: [], undo: [], results: [], notes: [] };
   }
+  const planObj = plan as PlanShape;
 
-  const actions = [];
-  const undo = [];
-  const notes = [];
-  const results = [];
-  const list = Array.isArray(plan.actions) ? plan.actions.slice(0, 12) : [];
+  const actions: string[] = [];
+  const undo: AgentUndoAction[] = [];
+  const notes: string[] = [];
+  const results: string[] = [];
+  const list: PlanAction[] = Array.isArray(planObj.actions) ? planObj.actions.slice(0, 12) : [];
   for (const item of list) {
     const name = item?.tool || item?.name;
     const args = item?.args || item?.arguments || {};
     if (!name) continue;
-    const out = await runTool(name, args, { guild, member });
+    const out = await runTool(name, args, { guild: guild as Guild, member: member as GuildMember });
     if (out.ok) {
       if (out.summary) actions.push(out.summary);
       if (out.undo?.length) undo.push(...out.undo);
-      results.push(out.summary || out.result);
+      results.push(out.summary || out.result || "");
     } else {
       notes.push(`failed ${name}: ${out.error}`);
     }
@@ -276,7 +377,7 @@ async function fallbackPlan({ system, prompt, guild, member, onProgress } = {}) 
     }
   }
 
-  let text = String(plan.reply || "").trim();
+  let text = String(planObj.reply || "").trim();
   if (!text && actions.length) {
     text = await writeLiveReply({ prompt, actions, results, notes });
   }
@@ -285,31 +386,40 @@ async function fallbackPlan({ system, prompt, guild, member, onProgress } = {}) 
   return { text, actions, undo, results, notes };
 }
 
-async function undoLastRun({ client, guild, state }) {
+interface AgentStateModule {
+  lastRun(client: AgentClient, guildId: string): AgentRun | null;
+  markUndone(client: AgentClient, guildId: string, runId: string): void;
+}
+
+export interface UndoLastRunResult {
+  ok: boolean;
+  run?: AgentRun;
+  lines: string[];
+}
+
+export async function undoLastRun({
+  client,
+  guild,
+  state,
+}: {
+  client: AgentClient;
+  guild: Guild;
+  state: AgentStateModule;
+}): Promise<UndoLastRunResult> {
   const run = state.lastRun(client, guild.id);
   if (!run) {
     return { ok: false, lines: ["nothing to undo — i haven't changed anything recently."] };
   }
-  const lines = [];
-  const reversed = [...run.undo].reverse();
+  const lines: string[] = [];
+  const reversed = [...(run.undo || [])].reverse();
   for (const action of reversed) {
     try {
       const out = await undoAction(guild, action);
       lines.push(out.ok ? `undid: ${out.summary}` : `couldn't undo: ${out.summary}`);
     } catch (err) {
-      lines.push(`couldn't undo: ${String(err.message || err).slice(0, 150)}`);
+      lines.push(`couldn't undo: ${String((err as Error)?.message || err).slice(0, 150)}`);
     }
   }
   state.markUndone(client, guild.id, run.id);
   return { ok: true, run, lines };
 }
-
-module.exports = {
-  runAgent,
-  undoLastRun,
-  writeLiveReply,
-  looksLikeChangeRequest,
-  UNDO_RE,
-  MAX_ROUNDS,
-  MAX_TOOL_CALLS,
-};

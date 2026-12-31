@@ -112,7 +112,7 @@ module.exports = {
     if (!interaction.client.memory) interaction.client.memory = new Map();
     let userData = interaction.client.memory.get(userId) || { history: [], model: DEFAULT_MODEL };
     const modelKey = userData.model || DEFAULT_MODEL;
-    const history = userData.history || [];
+    let history = userData.history || [];
 
     // Build system prompt
     const systemPrompt = `You are Chromed AI, a witty and edgy Discord bot. You speak with internet slang and lowercase mostly. Keep answers helpful and slightly sarcastic. Never use racial slurs or harmful content.`;

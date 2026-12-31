@@ -1,19 +1,165 @@
-// utils/musicFilters.js
+// utils/musicFilters.ts
 // Built-in Lavalink audio filters and per-user custom filter presets.
 // Custom filters live in client.memory so they survive restarts.
 
-const MAX_CUSTOM_FILTERS = 20;
+export const MAX_CUSTOM_FILTERS = 20;
 
-const round2 = (n) => Math.round(Number(n) * 100) / 100;
+export interface EqualizerBand {
+  band: number;
+  gain: number;
+}
 
-function bassBands(amount) {
+export interface TimescaleFilter {
+  speed: number;
+  pitch: number;
+  rate: number;
+}
+
+export interface TremoloFilter {
+  frequency: number;
+  depth: number;
+}
+
+export interface VibratoFilter {
+  frequency: number;
+  depth: number;
+}
+
+export interface RotationFilter {
+  rotationHz: number;
+}
+
+export interface LowPassFilter {
+  smoothing: number;
+}
+
+export interface ChannelMixFilter {
+  leftToLeft?: number;
+  leftToRight?: number;
+  rightToLeft?: number;
+  rightToRight?: number;
+}
+
+export interface KaraokeFilter {
+  level: number;
+  monoLevel: number;
+  filterBand: number;
+  filterWidth: number;
+}
+
+export interface DistortionFilter {
+  sinOffset: number;
+  sinScale: number;
+  cosOffset: number;
+  cosScale: number;
+  tanOffset: number;
+  tanScale: number;
+  offset: number;
+  scale: number;
+}
+
+export interface AudioFilters {
+  volume?: number;
+  equalizer?: EqualizerBand[];
+  karaoke?: KaraokeFilter;
+  timescale?: Partial<TimescaleFilter>;
+  tremolo?: Partial<TremoloFilter>;
+  vibrato?: Partial<VibratoFilter>;
+  rotation?: RotationFilter;
+  distortion?: Partial<DistortionFilter>;
+  channelMix?: ChannelMixFilter;
+  lowPass?: LowPassFilter;
+}
+
+export interface BuiltinFilter {
+  key: string;
+  label: string;
+  description: string;
+  filters: AudioFilters;
+}
+
+export interface CustomFilterEntry {
+  name: string;
+  filters: AudioFilters;
+  summary: string;
+  createdAt: number;
+}
+
+export interface CustomFilterOptions {
+  base?: string | null;
+  bass?: number | string | null;
+  treble?: number | string | null;
+  speed?: number | string | null;
+  pitch?: number | string | null;
+  rate?: number | string | null;
+  volume?: number | string | null;
+  rotation?: number | string | null;
+  tremolo?: number | string | null;
+  vibrato?: number | string | null;
+  lowpass?: number | string | null;
+  karaoke?: boolean | null;
+  distortion?: boolean | null;
+  mono?: boolean | null;
+  [key: string]: unknown;
+}
+
+export type BuildCustomFilterResult =
+  | { filters: AudioFilters; summary: string; error?: undefined }
+  | { error: string; filters?: undefined; summary?: undefined };
+
+export type NameValidation =
+  | { ok: true; name: string; error?: undefined }
+  | { error: string; ok?: undefined; name?: undefined };
+
+export type AddCustomFilterResult =
+  | { ok: true; entry: CustomFilterEntry; error?: undefined }
+  | { error: string; ok?: undefined; entry?: undefined };
+
+export type DeleteCustomFilterResult =
+  | { ok: true; entry: CustomFilterEntry; error?: undefined }
+  | { error: string; ok?: undefined; entry?: undefined };
+
+export interface ResolvedFilter {
+  key: string;
+  label: string;
+  description: string;
+  filters: AudioFilters;
+  reset?: boolean;
+  custom: boolean;
+}
+
+export interface FilterChoiceOptions {
+  includeReset?: boolean;
+  builtinsOnly?: boolean;
+  customOnly?: boolean;
+  limit?: number;
+}
+
+export interface FilterChoice {
+  name: string;
+  value: string;
+}
+
+export interface MemoryLike {
+  get?(key: string): unknown;
+  set?(key: string, value: unknown): unknown;
+  delete?(key: string): unknown;
+}
+
+export interface FilterClient {
+  memory?: MemoryLike | null;
+}
+
+const round2 = (n: number): number => Math.round(Number(n) * 100) / 100;
+
+function bassBands(amount: number): EqualizerBand[] {
   const weights = [1, 0.9, 0.75, 0.55, 0.35];
   return weights
     .map((w, band) => ({ band, gain: round2(Math.min(1, amount * 0.35 * w)) }))
     .filter((b) => b.gain > 0);
 }
 
-function trebleBands(amount) {
+function trebleBands(amount: number): EqualizerBand[] {
   const bands = [10, 11, 12, 13, 14];
   const weights = [0.35, 0.55, 0.75, 0.9, 1];
   return bands
@@ -21,8 +167,8 @@ function trebleBands(amount) {
     .filter((b) => b.gain > 0);
 }
 
-function mergeBands(...lists) {
-  const map = new Map();
+function mergeBands(...lists: EqualizerBand[][]): EqualizerBand[] {
+  const map = new Map<number, number>();
   for (const list of lists) {
     for (const band of list || []) map.set(Number(band.band), round2(band.gain));
   }
@@ -31,9 +177,9 @@ function mergeBands(...lists) {
     .map(([band, gain]) => ({ band, gain }));
 }
 
-const KARAOKE = { level: 1.0, monoLevel: 1.0, filterBand: 220.0, filterWidth: 100.0 };
-const MONO_MIX = { leftToLeft: 0.5, leftToRight: 0.5, rightToLeft: 0.5, rightToRight: 0.5 };
-const DISTORTION_MILD = {
+const KARAOKE: KaraokeFilter = { level: 1.0, monoLevel: 1.0, filterBand: 220.0, filterWidth: 100.0 };
+const MONO_MIX: ChannelMixFilter = { leftToLeft: 0.5, leftToRight: 0.5, rightToLeft: 0.5, rightToRight: 0.5 };
+const DISTORTION_MILD: DistortionFilter = {
   sinOffset: 0,
   sinScale: 1.08,
   cosOffset: 0,
@@ -43,7 +189,7 @@ const DISTORTION_MILD = {
   offset: 0.02,
   scale: 0.95,
 };
-const DISTORTION_STRONG = {
+const DISTORTION_STRONG: DistortionFilter = {
   sinOffset: 0.05,
   sinScale: 1.35,
   cosOffset: 0,
@@ -55,7 +201,7 @@ const DISTORTION_STRONG = {
 };
 
 // Built-in presets. Keys stay short slugs; labels are what users see.
-const BUILTIN_FILTERS = [
+export const BUILTIN_FILTERS: BuiltinFilter[] = [
   {
     key: "bassboost",
     label: "Bassboost",
@@ -263,7 +409,7 @@ const BUILTIN_FILTERS = [
 
 const BUILTIN_BY_KEY = new Map(BUILTIN_FILTERS.map((f) => [f.key, f]));
 
-function normName(value) {
+export function normName(value: unknown): string {
   return String(value ?? "")
     .trim()
     .toLowerCase()
@@ -271,10 +417,10 @@ function normName(value) {
     .replace(/\s+/g, " ");
 }
 
-function findBuiltin(name) {
+export function findBuiltin(name: unknown): BuiltinFilter | null {
   const raw = String(name ?? "").trim();
   if (!raw) return null;
-  if (BUILTIN_BY_KEY.has(raw.toLowerCase())) return BUILTIN_BY_KEY.get(raw.toLowerCase());
+  if (BUILTIN_BY_KEY.has(raw.toLowerCase())) return BUILTIN_BY_KEY.get(raw.toLowerCase()) ?? null;
   const wanted = normName(raw);
   return (
     BUILTIN_FILTERS.find(
@@ -283,32 +429,33 @@ function findBuiltin(name) {
   );
 }
 
-function cloneFilters(filters) {
-  return JSON.parse(JSON.stringify(filters && typeof filters === "object" ? filters : {}));
+function cloneFilters(filters: unknown): AudioFilters {
+  return JSON.parse(JSON.stringify(filters && typeof filters === "object" ? filters : {})) as AudioFilters;
 }
 
 // ── VALIDATION ──
-function validateFilterPayload(filters) {
-  const errors = [];
+export function validateFilterPayload(filters: unknown): string[] {
+  const errors: string[] = [];
   if (!filters || typeof filters !== "object" || Array.isArray(filters)) {
     return ["filter payload must be an object"];
   }
+  const payload = filters as Record<string, any>;
   const allowed = new Set([
     "volume", "equalizer", "karaoke", "timescale", "tremolo", "vibrato",
     "rotation", "distortion", "channelMix", "lowPass",
   ]);
-  for (const key of Object.keys(filters)) {
+  for (const key of Object.keys(payload)) {
     if (!allowed.has(key)) errors.push(`unknown filter field: ${key}`);
   }
-  if (filters.volume !== undefined) {
-    const v = Number(filters.volume);
+  if (payload.volume !== undefined) {
+    const v = Number(payload.volume);
     if (!Number.isFinite(v) || v < 0 || v > 5) errors.push("volume must be between 0 and 5");
   }
-  if (filters.equalizer !== undefined) {
-    if (!Array.isArray(filters.equalizer)) errors.push("equalizer must be a list of bands");
+  if (payload.equalizer !== undefined) {
+    if (!Array.isArray(payload.equalizer)) errors.push("equalizer must be a list of bands");
     else {
-      const seen = new Set();
-      for (const band of filters.equalizer) {
+      const seen = new Set<number>();
+      for (const band of payload.equalizer) {
         if (!band || !Number.isInteger(band.band) || band.band < 0 || band.band > 14) {
           errors.push("equalizer band must be an integer from 0 to 14");
           continue;
@@ -322,17 +469,17 @@ function validateFilterPayload(filters) {
       }
     }
   }
-  if (filters.timescale !== undefined) {
+  if (payload.timescale !== undefined) {
     for (const key of ["speed", "pitch", "rate"]) {
-      const v = filters.timescale?.[key];
+      const v = payload.timescale?.[key];
       if (v === undefined) continue;
       if (!Number.isFinite(Number(v)) || Number(v) <= 0 || Number(v) > 5) {
         errors.push(`timescale ${key} must be greater than 0 and at most 5`);
       }
     }
   }
-  if (filters.tremolo !== undefined) {
-    const { frequency, depth } = filters.tremolo || {};
+  if (payload.tremolo !== undefined) {
+    const { frequency, depth } = payload.tremolo || {};
     if (frequency !== undefined && (!Number.isFinite(Number(frequency)) || Number(frequency) <= 0)) {
       errors.push("tremolo frequency must be greater than 0");
     }
@@ -340,8 +487,8 @@ function validateFilterPayload(filters) {
       errors.push("tremolo depth must be greater than 0 and at most 1");
     }
   }
-  if (filters.vibrato !== undefined) {
-    const { frequency, depth } = filters.vibrato || {};
+  if (payload.vibrato !== undefined) {
+    const { frequency, depth } = payload.vibrato || {};
     if (frequency !== undefined && (!Number.isFinite(Number(frequency)) || Number(frequency) <= 0 || Number(frequency) > 14)) {
       errors.push("vibrato frequency must be greater than 0 and at most 14");
     }
@@ -349,17 +496,17 @@ function validateFilterPayload(filters) {
       errors.push("vibrato depth must be greater than 0 and at most 1");
     }
   }
-  if (filters.rotation !== undefined) {
-    const hz = Number(filters.rotation?.rotationHz);
+  if (payload.rotation !== undefined) {
+    const hz = Number(payload.rotation?.rotationHz);
     if (!Number.isFinite(hz) || hz < 0) errors.push("rotationHz must be 0 or more");
   }
-  if (filters.lowPass !== undefined) {
-    const smoothing = Number(filters.lowPass?.smoothing);
+  if (payload.lowPass !== undefined) {
+    const smoothing = Number(payload.lowPass?.smoothing);
     if (!Number.isFinite(smoothing) || smoothing <= 1) errors.push("lowPass smoothing must be greater than 1");
   }
-  if (filters.channelMix !== undefined) {
+  if (payload.channelMix !== undefined) {
     for (const key of ["leftToLeft", "leftToRight", "rightToLeft", "rightToRight"]) {
-      const v = filters.channelMix?.[key];
+      const v = payload.channelMix?.[key];
       if (v === undefined) continue;
       const num = Number(v);
       if (!Number.isFinite(num) || num < 0 || num > 1) {
@@ -371,8 +518,8 @@ function validateFilterPayload(filters) {
 }
 
 // ── CUSTOM FILTER BUILDER ──
-function describeFilters(filters) {
-  const parts = [];
+export function describeFilters(filters: AudioFilters): string {
+  const parts: string[] = [];
   if (filters.equalizer?.length) {
     const low = filters.equalizer.filter((b) => b.band <= 4);
     const high = filters.equalizer.filter((b) => b.band >= 10);
@@ -397,8 +544,8 @@ function describeFilters(filters) {
   return parts.join(" · ") || "empty";
 }
 
-function buildCustomFilter(options = {}) {
-  let filters = {};
+export function buildCustomFilter(options: CustomFilterOptions = {}): BuildCustomFilterResult {
+  let filters: AudioFilters = {};
   let touched = false;
 
   if (options.base !== null && options.base !== undefined && String(options.base).trim()) {
@@ -408,7 +555,7 @@ function buildCustomFilter(options = {}) {
     touched = true;
   }
 
-  const num = (key) => {
+  const num = (key: string): number | null => {
     const value = options[key];
     if (value === null || value === undefined) return null;
     const n = Number(value);
@@ -419,7 +566,7 @@ function buildCustomFilter(options = {}) {
   const treble = num("treble");
   if (bass !== null || treble !== null) {
     touched = true;
-    const current = new Map((filters.equalizer || []).map((b) => [Number(b.band), Number(b.gain)]));
+    const current = new Map<number, number>((filters.equalizer || []).map((b) => [Number(b.band), Number(b.gain)]));
     if (bass !== null) {
       for (let band = 0; band <= 4; band++) current.delete(band);
       for (const b of bassBands(Math.max(0, bass))) current.set(b.band, b.gain);
@@ -441,7 +588,7 @@ function buildCustomFilter(options = {}) {
   const rate = num("rate");
   if (speed !== null || pitch !== null || rate !== null) {
     touched = true;
-    const ts = { speed: 1, pitch: 1, rate: 1, ...(filters.timescale || {}) };
+    const ts: TimescaleFilter = { speed: 1, pitch: 1, rate: 1, ...(filters.timescale || {}) };
     if (speed !== null) ts.speed = round2(speed);
     if (pitch !== null) ts.pitch = round2(pitch);
     if (rate !== null) ts.rate = round2(rate);
@@ -514,23 +661,23 @@ function buildCustomFilter(options = {}) {
 }
 
 // ── STORAGE ──
-const filterKey = (userId) => `music_filters_${userId}`;
+const filterKey = (userId: string): string => `music_filters_${userId}`;
 
-function getCustomFilters(client, userId) {
+export function getCustomFilters(client: FilterClient | null | undefined, userId: string): CustomFilterEntry[] {
   const raw = client?.memory?.get?.(filterKey(userId));
   if (!Array.isArray(raw)) return [];
   return raw.filter(
-    (f) => f && typeof f.name === "string" && f.filters && typeof f.filters === "object"
+    (f): f is CustomFilterEntry => Boolean(f && typeof f.name === "string" && f.filters && typeof f.filters === "object")
   );
 }
 
-function saveCustomFilters(client, userId, list) {
+function saveCustomFilters(client: FilterClient | null | undefined, userId: string, list: CustomFilterEntry[]): void {
   if (!client?.memory) return;
-  if (!list.length) client.memory.delete(filterKey(userId));
-  else client.memory.set(filterKey(userId), list);
+  if (!list.length) client.memory.delete?.(filterKey(userId));
+  else client.memory.set?.(filterKey(userId), list);
 }
 
-function validateCustomFilterName(raw) {
+export function validateCustomFilterName(raw: unknown): NameValidation {
   const name = String(raw ?? "").trim().replace(/\s+/g, " ");
   if (name.length < 2) return { error: "filter name needs at least 2 characters." };
   if (name.length > 24) return { error: "filter name must be 24 characters or fewer." };
@@ -544,7 +691,11 @@ function validateCustomFilterName(raw) {
   return { ok: true, name };
 }
 
-function findCustomFilter(client, userId, rawName) {
+export function findCustomFilter(
+  client: FilterClient | null | undefined,
+  userId: string,
+  rawName: unknown
+): CustomFilterEntry | null {
   let name = String(rawName ?? "").trim();
   if (/^(custom|my):/i.test(name)) name = name.slice(name.indexOf(":") + 1).trim();
   const wanted = normName(name);
@@ -552,9 +703,14 @@ function findCustomFilter(client, userId, rawName) {
   return getCustomFilters(client, userId).find((f) => normName(f.name) === wanted) || null;
 }
 
-function addCustomFilter(client, userId, rawName, filters) {
+export function addCustomFilter(
+  client: FilterClient | null | undefined,
+  userId: string,
+  rawName: unknown,
+  filters: AudioFilters
+): AddCustomFilterResult {
   const checked = validateCustomFilterName(rawName);
-  if (checked.error) return checked;
+  if (!checked.ok) return checked;
   const list = getCustomFilters(client, userId);
   if (list.length >= MAX_CUSTOM_FILTERS) {
     return { error: `you already have **${MAX_CUSTOM_FILTERS}** custom filters. delete one first.` };
@@ -562,7 +718,7 @@ function addCustomFilter(client, userId, rawName, filters) {
   if (list.some((f) => normName(f.name) === normName(checked.name))) {
     return { error: `you already have a custom filter named **${checked.name}**. delete it first to replace it.` };
   }
-  const entry = {
+  const entry: CustomFilterEntry = {
     name: checked.name,
     filters: cloneFilters(filters),
     summary: describeFilters(filters),
@@ -573,7 +729,11 @@ function addCustomFilter(client, userId, rawName, filters) {
   return { ok: true, entry };
 }
 
-function deleteCustomFilter(client, userId, rawName) {
+export function deleteCustomFilter(
+  client: FilterClient | null | undefined,
+  userId: string,
+  rawName: unknown
+): DeleteCustomFilterResult {
   const hit = findCustomFilter(client, userId, rawName);
   if (!hit) return { error: "you do not have a custom filter with that name." };
   const list = getCustomFilters(client, userId).filter((f) => f !== hit);
@@ -581,7 +741,11 @@ function deleteCustomFilter(client, userId, rawName) {
   return { ok: true, entry: hit };
 }
 
-function resolveFilter(client, userId, raw) {
+export function resolveFilter(
+  client: FilterClient | null | undefined,
+  userId: string,
+  raw: unknown
+): ResolvedFilter | null {
   const value = String(raw ?? "").trim();
   if (!value) return null;
   if (normName(value) === "reset") {
@@ -613,7 +777,7 @@ function resolveFilter(client, userId, raw) {
   return hit ? customEntry(hit) : null;
 }
 
-function customEntry(hit) {
+function customEntry(hit: CustomFilterEntry): ResolvedFilter {
   return {
     key: `custom:${hit.name}`,
     label: hit.name,
@@ -623,10 +787,15 @@ function customEntry(hit) {
   };
 }
 
-function filterChoices(client, userId, query = "", opts = {}) {
+export function filterChoices(
+  client: FilterClient | null | undefined,
+  userId: string,
+  query = "",
+  opts: FilterChoiceOptions = {}
+): FilterChoice[] {
   const { includeReset = true, builtinsOnly = false, customOnly = false, limit = 25 } = opts;
   const q = normName(query);
-  const out = [];
+  const out: FilterChoice[] = [];
   // Reset and the user's own filters come first so the 25-choice limit never hides them.
   if (includeReset && !customOnly && !builtinsOnly && (!q || "reset".includes(q))) {
     out.push({ name: "Reset — remove all active filters", value: "reset" });
@@ -648,20 +817,3 @@ function filterChoices(client, userId, query = "", opts = {}) {
   }
   return out.slice(0, limit);
 }
-
-module.exports = {
-  MAX_CUSTOM_FILTERS,
-  BUILTIN_FILTERS,
-  findBuiltin,
-  validateFilterPayload,
-  buildCustomFilter,
-  describeFilters,
-  validateCustomFilterName,
-  getCustomFilters,
-  addCustomFilter,
-  deleteCustomFilter,
-  findCustomFilter,
-  resolveFilter,
-  filterChoices,
-  normName,
-};
