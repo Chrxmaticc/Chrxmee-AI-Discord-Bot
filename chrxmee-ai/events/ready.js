@@ -4,11 +4,20 @@ module.exports = {
   async execute(client) {
     try {
       console.log(`Chrxmee AI ready as ${client.user.tag}`);
-      
-      client.user.setPresence({
-        activities: [{ name: "Helping users everywhere!", type: 0 }],
-        status: "online",
-      });
+
+      let savedStatus = null;
+      try {
+        const { getSavedStatus, statusPresence } = require("../utils/botProfile");
+        savedStatus = await getSavedStatus(client);
+        if (savedStatus) client.user.setPresence(statusPresence(savedStatus));
+      } catch {}
+
+      if (!savedStatus) {
+        client.user.setPresence({
+          activities: [{ name: "Helping users everywhere!", type: 0 }],
+          status: "online",
+        });
+      }
 
       process.on("unhandledRejection", (error) => {
         console.error("Unhandled promise rejection:", error);

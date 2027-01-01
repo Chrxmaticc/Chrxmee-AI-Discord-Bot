@@ -1,6 +1,8 @@
 const { EmbedBuilder, PermissionFlagsBits } = require("discord.js");
 
 const { engine } = require('../cogs/verification');
+const { getPreferences, installPreferenceHooks } = require('../utils/preferences');
+const { isCommandDisabled } = require('../utils/toggles');
 
 module.exports = {
   name: "interactionCreate",
@@ -8,6 +10,14 @@ module.exports = {
     const client = interaction.client;
 
     if (interaction.user.bot) return;
+
+    // apply this user's reply preferences to every response from this interaction
+    if (client.pool && !interaction.isAutocomplete()) {
+      try {
+        const prefs = await getPreferences(client.pool, interaction.user.id);
+        installPreferenceHooks(interaction, prefs);
+      } catch {}
+    }
 
     /* ═══════════ verification handlers — FIRST ═══════════ */
 
@@ -198,6 +208,19 @@ module.exports = {
     if (interaction.isChatInputCommand() || interaction.isContextMenuCommand()) {
       const command = client.commands.get(interaction.commandName);
       if (!command) return;
+
+      // server admins can turn commands or whole plugins off with /toggle
+      if (interaction.isChatInputCommand() && interaction.guildId && client.pool) {
+        try {
+          const disabled = await isCommandDisabled(client.pool, interaction.guildId, interaction.commandName);
+          if (disabled) {
+            return interaction.reply({
+              content: `\`/${interaction.commandName}\` is disabled in this server. an admin can turn it on with \`/toggle\`.`,
+              flags: 64,
+            }).catch(() => {});
+          }
+        } catch {}
+      }
 
       try {
         await command.execute(interaction, client);

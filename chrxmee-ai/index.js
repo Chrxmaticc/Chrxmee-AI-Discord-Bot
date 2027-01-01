@@ -8,6 +8,9 @@ const path = require("path");
 const { Pool } = require("pg");
 const { setupAntinukeEvents } = require("./antinukeEvents");
 const { addSpeechEvent } = require("discord-speech-recognition");
+const botProfile = require("./utils/botProfile");
+const { ensureTables: ensurePreferenceTables } = require("./utils/preferences");
+const { ensureTables: ensureToggleTables } = require("./utils/toggles");
 
 // ==================== HELPERS ====================
 function msToTime(ms) {
@@ -19,22 +22,50 @@ function msToTime(ms) {
 }
 
 // ==================== PFP ROTATION ====================
-const pfps = [
-  path.join(__dirname, "pfps", "pfp1.png"),
-  path.join(__dirname, "pfps", "pfp2.png"),
-  path.join(__dirname, "pfps", "pfp3.png"),
-];
+const PFP_DIR = path.join(__dirname, "pfps");
+
+function listPfpFiles() {
+  try {
+    return fs.readdirSync(PFP_DIR)
+      .filter((file) => /\.(png|jpe?g|gif|webp)$/i.test(file))
+      .sort()
+      .map((file) => path.join(PFP_DIR, file));
+  } catch {
+    return [];
+  }
+}
 
 async function rotateAvatar(client) {
+  // a saved force-customize avatar replaces the normal 30-minute rotation
+  try {
+    if (client.pool) {
+      const profile = await botProfile.getProfile(client.pool);
+      if (profile?.avatar_data) {
+        try {
+          if (await botProfile.applySavedAvatar(client, profile)) console.log("Avatar kept: saved force-customize avatar applied");
+        } catch (err) {
+          console.error("Failed to apply saved avatar:", err.message);
+        }
+        return;
+      }
+    }
+  } catch (err) {
+    console.error("Saved avatar check failed:", err.message);
+  }
+
+  // no rotation images in pfps/ (or the folder is missing): keep the current avatar
+  const files = listPfpFiles();
+  if (!files.length) return;
+
   const now = new Date();
   const hour = now.getHours();
   const minutes = now.getMinutes();
 
   const halfHourSlot = Math.floor(minutes / 30);
-  const index = (hour * 2 + halfHourSlot) % 3;
+  const index = (hour * 2 + halfHourSlot) % files.length;
 
   try {
-    const avatarBuffer = fs.readFileSync(pfps[index]);
+    const avatarBuffer = fs.readFileSync(files[index]);
     await client.user.setAvatar(avatarBuffer);
     console.log(`Avatar set to pic ${index + 1} (${hour}:${String(minutes).padStart(2, "0")})`);
   } catch (err) {
@@ -122,6 +153,8 @@ const client = new Client({
 client.commands = new Collection();
 client.memory = new Map();
 client.snipes = new Map();
+client.editSnipes = new Map();
+client.reactionSnipes = new Map();
 client.msToTime = msToTime;
 
 
@@ -221,32 +254,8 @@ for (const cogName of ["economy", "gambling", "pets", "automation", "verificatio
 }
 
 // ==================== SNIPE SYSTEM ====================
-client.on("messageDelete", (message) => {
-  if (message.author?.bot || !message.content) return;
-  const snipes = client.snipes.get(message.channelId) || [];
-  snipes.push({ author: message.author, content: message.content, timestamp: new Date(), type: "delete" });
-  if (snipes.length > 100) snipes.shift();
-  client.snipes.set(message.channelId, snipes);
-
-  const text = message.content.toLowerCase();
-  let roast = "";
-  if (text.includes("kill") || text.includes("die") || text.includes("murder")) {
-    roast = `hey man ${message.author}, dont say threats <:Son:1526536930693484575>`;
-  } else if (text.includes("fuck") || text.includes("bitch") || text.includes("shit")) {
-    roast = `hey twin ${message.author} dont swear ples, JS KIDDING. but dont be callin nobody a bih got me?.`;
-  } else if (text.includes("ugly") || text.includes("stupid") || text.includes("loser")) {
-    roast = `hey bro ${message.author} stop projecting yourself its not nice to talk about yourself that way :(.`;
-  }
-  if (roast) message.channel.send(roast).catch(() => {});
-});
-
-client.on("messageUpdate", (oldMsg, newMsg) => {
-  if (oldMsg.author?.bot || oldMsg.content === newMsg.content) return;
-  const snipes = client.snipes.get(oldMsg.channelId) || [];
-  snipes.push({ author: oldMsg.author, content: newMsg.content, oldContent: oldMsg.content, timestamp: new Date(), type: "edit" });
-  if (snipes.length > 100) snipes.shift();
-  client.snipes.set(oldMsg.channelId, snipes);
-});
+// Deleted, edited and reaction snipes are stored by events/messageDelete.js,
+// events/messageUpdate.js and events/messageReactionRemove.js (500 per channel).
 
 // ==================== COMMAND & EVENT LOADING ====================
 const commandsPath = path.join(__dirname, "commands");
@@ -280,9 +289,18 @@ const TWITCH_URL = "https://twitch.tv/chrxmeelst";
 const DISCORD_INVITE = "https://discord.gg/kSnTmCKhQj";
 
 let heartbeatCount = 0;
-setInterval(() => {
+setInterval(async () => {
   heartbeatCount++;
   if (client.user) {
+    // force-customized status stays in place instead of the random heartbeat
+    try {
+      const savedStatus = client.pool ? await botProfile.getSavedStatus(client) : null;
+      if (savedStatus) {
+        console.log(`[HEARTBEAT #${heartbeatCount}] custom status kept: ${savedStatus}`);
+        return;
+      }
+    } catch {}
+
     const activities = [
       "competing in the discord ai competition. ggs chatcord.",
       "i have beef with chatcord, hes buns, im better. haha",
@@ -314,7 +332,17 @@ client.once("ready", async () => {
 
     await stateReady;
 
-    // PFP ROTATION — set immediately on boot, 60-second window
+    // saved force-customize profile + preference/toggle tables
+    try {
+      await ensurePreferenceTables(pool);
+      await ensureToggleTables(pool);
+      const applied = await botProfile.applyBotProfile(client);
+      if (applied.length) console.log(`[bot profile] restored: ${applied.join(", ")}`);
+    } catch (err) {
+      console.error("[bot profile] startup apply failed:", err.message);
+    }
+
+    // PFP ROTATION — set immediately on boot, 60-second window (skipped if a custom avatar is saved)
     await rotateAvatar(client);
     let lastPfpSlot = null;
 
@@ -367,8 +395,9 @@ require("./cogs/persona").handlers.install(client);
       console.error(" Slash command registration failed:", err);
     }
 
-    // Initial streaming presence
-    client.user.setPresence({
+    // Initial streaming presence (a saved force-customize status wins)
+    const savedStartupStatus = await botProfile.getSavedStatus(client).catch(() => null);
+    client.user.setPresence(savedStartupStatus ? botProfile.statusPresence(savedStartupStatus) : {
       status: "online",
       activities: [{
         name: "the discord ai competition!! now stfu chatcord.",
@@ -391,27 +420,6 @@ await pgClient.query(`
   );
   ALTER TABLE guild_settings ADD COLUMN IF NOT EXISTS show_support_link BOOLEAN DEFAULT TRUE;
   
-  CREATE TABLE IF NOT EXISTS user_premium (
-    user_id BIGINT,
-    server_id BIGINT DEFAULT 0,
-    premium_type TEXT NOT NULL,
-    expires_at TIMESTAMP,
-    temperature REAL DEFAULT 0.75,
-    embed_mode BOOLEAN DEFAULT FALSE,
-    embed_color TEXT DEFAULT '7c7ce0',
-    PRIMARY KEY (user_id, server_id)
-  );
-  ALTER TABLE user_premium ADD COLUMN IF NOT EXISTS temperature REAL DEFAULT 0.75;
-  ALTER TABLE user_premium ADD COLUMN IF NOT EXISTS embed_mode BOOLEAN DEFAULT FALSE;
-  ALTER TABLE user_premium ADD COLUMN IF NOT EXISTS embed_color TEXT DEFAULT '7c7ce0';
-
-  CREATE TABLE IF NOT EXISTS premium_tokens (
-    id SERIAL PRIMARY KEY,
-    owner_id BIGINT NOT NULL,
-    type TEXT NOT NULL,
-    created_at TIMESTAMP DEFAULT NOW()
-  );
-
   CREATE TABLE IF NOT EXISTS user_fonts (
     user_id BIGINT PRIMARY KEY,
     style TEXT DEFAULT 'normal'
@@ -1434,27 +1442,6 @@ console.log("server_backups table ready");
     await pgClient.query(`ALTER TABLE guild_settings ADD COLUMN IF NOT EXISTS show_support_link BOOLEAN DEFAULT TRUE`);
 console.log("guild_settings.show_support_link column ready");
 
-    await pgClient.query(`CREATE TABLE IF NOT EXISTS premium_tokens (
-  id SERIAL PRIMARY KEY,
-  owner_id BIGINT NOT NULL,
-  type TEXT NOT NULL,
-  created_at TIMESTAMP DEFAULT NOW()
-)`);
-console.log("premium_tokens table ready");
-    
-    // ─── Fix user_premium primary key ──────────
-await pgClient.query(`ALTER TABLE user_premium ADD COLUMN IF NOT EXISTS server_id BIGINT`);
-console.log("server_id column ready");
-
-// Set NULL server_ids to 0 (so primary key works)
-await pgClient.query(`UPDATE user_premium SET server_id = 0 WHERE server_id IS NULL`);
-console.log("Existing rows updated with server_id = 0");
-
-// Drop old constraint and add composite key
-await pgClient.query(`ALTER TABLE user_premium DROP CONSTRAINT IF EXISTS user_premium_pkey`);
-await pgClient.query(`ALTER TABLE user_premium ADD PRIMARY KEY (user_id, server_id)`);
-console.log("user_premium primary key set to (user_id, server_id)");
-    
     // ─── Custom Commands ────────────────────────
 await pgClient.query(`CREATE TABLE IF NOT EXISTS custom_commands (
   id SERIAL PRIMARY KEY,
@@ -1468,33 +1455,6 @@ await pgClient.query(`CREATE TABLE IF NOT EXISTS custom_commands (
 )`);
 console.log("custom_commands table ready");
  
-    // ─── Premium System ─────────────────────────
-await pgClient.query(`CREATE TABLE IF NOT EXISTS user_premium (
-  user_id BIGINT PRIMARY KEY,
-  premium_type TEXT NOT NULL,
-  expires_at TIMESTAMP,
-  temperature REAL DEFAULT 0.75,
-  embed_mode BOOLEAN DEFAULT FALSE,
-  embed_color TEXT DEFAULT '7c7ce0'
-)`);
-console.log("user_premium table ready");
-    
-// Add premium tokens
-    await pgClient.query(`CREATE TABLE IF NOT EXISTS premium_tokens (
-  id SERIAL PRIMARY KEY,
-  owner_id BIGINT NOT NULL,
-  type TEXT NOT NULL,
-  created_at TIMESTAMP DEFAULT NOW()
-)`);
-console.log("premium_tokens table ready");
-
-// Add premium feature columns (safe to run every time)
-await pgClient.query(`ALTER TABLE user_premium ADD COLUMN IF NOT EXISTS temperature REAL DEFAULT 0.75`);
-await pgClient.query(`ALTER TABLE user_premium ADD COLUMN IF NOT EXISTS embed_mode BOOLEAN DEFAULT FALSE`);
-await pgClient.query(`ALTER TABLE user_premium ADD COLUMN IF NOT EXISTS embed_color TEXT DEFAULT '7c7ce0'`);
-await pgClient.query(`ALTER TABLE user_premium ADD COLUMN IF NOT EXISTS server_id BIGINT`);
-console.log("user_premium columns verified");
-
 // ─── Global Swear Block ─────────────────────
 await pgClient.query(`CREATE TABLE IF NOT EXISTS swear_block (
   guild_id TEXT PRIMARY KEY,

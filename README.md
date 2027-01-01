@@ -56,6 +56,14 @@ Set `NODE_ENV=production` or an HTTPS `DASHBOARD_BASE_URL` so session cookies us
 - `/report reason:... [user] [type] [message]` sends a report to the channel set with `/reports channel #channel`. `/reports ping type:user role:@Staff` sets the ping role for a report type; `/reports type-add`, `type-remove`, `types`, `toggle`, `tickets enabled:true category_id:...`, and `settings` manage the rest. When report tickets are on and tickets are set up, the reporter and staff can press "open a ticket" on the report.
 - `/embed v2 code:<lines>` sends a Components V2 message with `color`, `title`, `text`, `field`, `section` (thumbnail or link button), `separator`, `gallery`, and `button` lines. Run it with no code to see the template. Other `/embed` subcommands also send Components V2 containers.
 
+### Preferences, snipe browsing, toggles, and saved bot profile
+- `/preference` sets your embed color, embed style (`default`, `cubed`, `circular`, `text`), AI embed replies, AI temperature, private slash replies, and media consent. Preferences apply to every slash and prefix command reply. `/preference reset` clears them.
+- Media consent is off by default. `/quote` blocks using another user's name or avatar until that user runs `/preference media-consent allowed:true`.
+- `/snipe deleted|edited|reaction` opens a browser with buttons to step through the last 500 messages per channel. `/snipe clear` (Manage Messages) wipes the channel history.
+- `/toggle command|plugin|list|reset` (Manage Server) turns single commands or whole plugins off or on for a server. Disabled commands are blocked in slash and prefix use and hidden from `/help`.
+- `/owner bot` changes (pfp, banner, bio, username, status) are saved in Postgres and applied again on every restart. A saved avatar replaces the 30-minute avatar rotation and a saved status replaces the random heartbeat status. `/owner bot reset` clears saved fields.
+- The premium system is removed. Self prefix, AI temperature, AI embeds and embed color are free `/preference` options.
+
 ## External Dependencies
 
 ### Third-Party Services

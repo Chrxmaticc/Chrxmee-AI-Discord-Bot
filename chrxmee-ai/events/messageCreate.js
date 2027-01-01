@@ -11,6 +11,7 @@ const {
 } = require("../tools");
 const { stripMassPings, NO_MENTIONS } = require("../utils/mentions");
 const aiSettings = require("../cogs/ai/settings");
+const { getPreferences, applyPayloadPreferences } = require("../utils/preferences");
 
 // ─── DEBUG TOGGLE ────────────────────────────────────────────
 const DEBUG_VISION = true;
@@ -853,31 +854,15 @@ async function handleCustomCommand(message, client) {
   return false;
 }
 
-// ─── PREMIUM ───
-async function getPremiumSettings(pool, userId, guildId) {
+// ─── USER PREFERENCES (replaces the old premium check) ───
+async function getPremiumSettings(pool, userId) {
   try {
-    let res = await pool.query(
-      `SELECT temperature, embed_mode, embed_color FROM user_premium
-       WHERE user_id = $1 AND server_id = 0
-       AND (premium_type = 'forever' OR (expires_at > NOW()))`,
-      [userId]
-    );
-    if (!res.rows[0] && guildId) {
-      res = await pool.query(
-        `SELECT temperature, embed_mode, embed_color FROM user_premium
-         WHERE server_id = $1
-         AND (premium_type = 'forever' OR (expires_at > NOW()))
-         LIMIT 1`,
-        [guildId]
-      );
-    }
-    if (!res.rows[0]) return null;
-    const { temperature, embed_mode, embed_color } = res.rows[0];
+    const prefs = await getPreferences(pool, userId);
     return {
-      temperature: temperature || 0.75,
-      embedMode: embed_mode || false,
-      embedColor: embed_color || '7c7ce0',
-      isPremium: true,
+      temperature: prefs.temperature ?? 0.75,
+      embedMode: prefs.aiEmbed,
+      embedColor: prefs.embedColor || "7c7ce0",
+      embedStyle: prefs.embedStyle || "default",
     };
   } catch { return null; }
 }
@@ -915,7 +900,11 @@ async function sendAiReply(message, text, userId, client) {
         .setAuthor({ name: message.author.username, iconURL: message.author.displayAvatarURL() })
         .setDescription(finalText)
         .setFooter({ text: "Chromed AI · 炫克人工智能" });
-      return message.reply({ embeds: [embed], allowedMentions: NO_MENTIONS }).catch(() => {});
+      const payload = applyPayloadPreferences(
+        { embeds: [embed] },
+        { embedColor: null, embedStyle: premium.embedStyle || "default" }
+      );
+      return message.reply({ ...payload, allowedMentions: NO_MENTIONS }).catch(() => {});
     } catch {}
   }
 

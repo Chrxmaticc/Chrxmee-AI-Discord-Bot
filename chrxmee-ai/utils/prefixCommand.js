@@ -4,6 +4,8 @@
 // positional options all work.
 
 const { MessageFlags } = require("discord.js");
+const { getPreferences, installPreferenceHooks } = require("./preferences");
+const { isCommandDisabled } = require("./toggles");
 
 const E = {
   success: "<:Verified_Icon:1527194184841167010>",
@@ -684,6 +686,14 @@ function makeFakeInteraction({ client, message, commandName, group, sub, entries
 }
 
 async function runPrefixCommand({ client, message, command, displayName, parseText, forcedGroup, forcedSub, prefix }) {
+  // respect per-server command and plugin toggles
+  if (client.pool && message.guildId) {
+    const disabled = await isCommandDisabled(client.pool, message.guildId, command.data.name).catch(() => false);
+    if (disabled) {
+      return { message: `${E.error} \`${command.data.name}\` is disabled in this server. an admin can turn it on with \`/toggle\`.` };
+    }
+  }
+
   const parsed = await parseCommandArgs({ command, parseText, forcedGroup, forcedSub, message, prefix, displayName });
   if (parsed.error) return { message: parsed.error };
 
@@ -724,6 +734,10 @@ async function runPrefixCommand({ client, message, command, displayName, parseTe
     sub,
     entries,
   });
+  try {
+    const prefs = await getPreferences(client.pool, message.author.id);
+    installPreferenceHooks(interaction, prefs);
+  } catch {}
   await command.execute(interaction, client);
   return { ok: true };
 }

@@ -94,7 +94,7 @@ module.exports = {
     const userId = message.author.id;
     const guildId = message.guildId;
 
-    // ─── SELF PREFIX (premium only) ───
+    // ─── SELF PREFIX ───
     let selfPrefix = null;
     try {
       const selfPrefRes = await pool.query(
@@ -102,15 +102,7 @@ module.exports = {
         [message.author.id]
       );
       if (selfPrefRes.rows[0]?.prefix) {
-        const premiumRes = await pool.query(
-          `SELECT 1 FROM user_premium
-           WHERE user_id = $1 AND server_id IS NULL
-           AND (premium_type = 'forever' OR expires_at > NOW())`,
-          [message.author.id]
-        );
-        if (premiumRes.rows.length > 0) {
-          selfPrefix = selfPrefRes.rows[0].prefix;
-        }
+        selfPrefix = selfPrefRes.rows[0].prefix;
       }
     } catch (err) {
       console.error("self prefix check failed:", err.message);

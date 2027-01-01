@@ -24,13 +24,27 @@ module.exports = {
     ),
 
   async execute(interaction) {
+    const text = interaction.options.getString("text");
+    const target = interaction.options.getUser("user") || interaction.user;
+    const requester = interaction.user;
+
+    // media consent: another user's avatar and name need their opt-in first
+    if (target && target.id !== requester.id && !target.bot) {
+      try {
+        const { hasMediaConsent } = require("../utils/preferences");
+        const allowed = await hasMediaConsent(interaction.client?.pool, target.id);
+        if (!allowed) {
+          const content = `${E.error} **${target.username}** has not allowed media consent yet. they can allow it with \`/preference media-consent allowed:true\`.`;
+          if (interaction.deferred || interaction.replied) return interaction.editReply({ content }).catch(() => {});
+          return interaction.reply({ content, flags: 64 }).catch(() => {});
+        }
+      } catch {}
+    }
+
     const isButtonSim = interaction.isButton && interaction.isButton();
     if (!isButtonSim) {
       try { await interaction.deferReply(); } catch {}
     }
-
-    const text = interaction.options.getString("text");
-    const target = interaction.options.getUser("user") || interaction.user;
 
     try {
       // create canvas

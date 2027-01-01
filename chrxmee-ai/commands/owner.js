@@ -394,49 +394,67 @@ async function handleGlobal(interaction, client, sub) {
 async function handleBot(interaction, client, sub) {
   await interaction.deferReply();
   const results = [];
+  const pool = client.pool;
+  const botProfile = require("../utils/botProfile");
+
+  async function download(url) {
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`download failed (${res.status})`);
+    return Buffer.from(await res.arrayBuffer());
+  }
+
+  async function saveAvatar(buffer, label) {
+    await client.user.setAvatar(buffer);
+    if (typeof client.user.fetch === "function") await client.user.fetch(true).catch(() => {});
+    await botProfile.saveProfile(pool, {
+      avatarData: botProfile.toDataUri(buffer),
+      avatarHash: client.user.avatar || "applied",
+    });
+    results.push(`✅ ${label} updated and saved`);
+  }
 
   async function changePfp(attachment) {
     if (!attachment) return;
-    const res = await fetch(attachment.url);
-    const buffer = Buffer.from(await res.arrayBuffer());
-    await client.user.setAvatar(buffer);
-    results.push("✅ PFP updated");
+    const buffer = await download(attachment.url);
+    await saveAvatar(buffer, "PFP");
   }
 
   async function changePfpUrl(url) {
-    const res = await fetch(url);
-    const buffer = Buffer.from(await res.arrayBuffer());
-    await client.user.setAvatar(buffer);
-    results.push("✅ PFP updated (URL)");
+    const buffer = await download(url);
+    await saveAvatar(buffer, "PFP (URL)");
   }
 
   async function changeBanner(attachment) {
     if (!attachment) return;
-    const res = await fetch(attachment.url);
-    const buffer = Buffer.from(await res.arrayBuffer());
+    const buffer = await download(attachment.url);
     await client.user.setBanner(buffer);
-    results.push("✅ Banner updated");
+    if (typeof client.user.fetch === "function") await client.user.fetch(true).catch(() => {});
+    await botProfile.saveProfile(pool, {
+      bannerData: botProfile.toDataUri(buffer),
+      bannerHash: client.user.banner || "applied",
+    });
+    results.push("✅ Banner updated and saved");
   }
 
   async function changeBio(text) {
     if (!text) return;
     await client.rest.patch("/users/@me", { body: { bio: text } });
-    results.push("✅ Bio updated");
+    await botProfile.saveProfile(pool, { bio: text });
+    results.push("✅ Bio updated and saved");
   }
 
   async function changeUsername(name) {
     if (!name) return;
     await client.user.setUsername(name);
-    results.push(`✅ Username → **${name}**`);
+    await botProfile.saveProfile(pool, { username: name });
+    results.push(`✅ Username → **${name}** (saved)`);
   }
 
   async function changeStatus(text) {
     if (!text) return;
-    client.user.setPresence({
-      status: "online",
-      activities: [{ name: text, type: 1, url: "https://twitch.tv/chrxmeelst" }],
-    });
-    results.push(`✅ Status → "${text}"`);
+    client.user.setPresence(botProfile.statusPresence(text));
+    await botProfile.saveProfile(pool, { status: text });
+    results.push(`✅ Status → "${text}" (saved)`);
   }
 
   try {
@@ -455,9 +473,15 @@ async function handleBot(interaction, client, sub) {
       await changeStatus(interaction.options.getString("status"));
     }
 
+    if (sub === "reset") {
+      const what = interaction.options.getString("what") || "all";
+      await botProfile.clearProfile(pool, what);
+      results.push(`✅ Saved ${what === "all" ? "profile customization" : what} cleared`);
+    }
+
     const embed = new EmbedBuilder()
       .setTitle("🔧 Force Customize Results")
-      .setDescription(results.join("\n") || "Nothing changed — provide at least one option.")
+      .setDescription((results.join("\n") || "Nothing changed — provide at least one option.") + "\n\n-# saved fields are applied again on every restart. use `/owner bot reset` to clear them.")
       .setColor(0x00ff00)
       .setFooter({ text: "chrxmaticc ai — owner override" });
 
@@ -578,7 +602,7 @@ module.exports = {
     )
 
     .addSubcommandGroup(g =>
-      g.setName("bot").setDescription("change the bot's own profile (old force-customize)")
+      g.setName("bot").setDescription("change the bot's own profile (saved across restarts)")
         .addSubcommand(s =>
           s.setName("pfp").setDescription("force change PFP")
             .addAttachmentOption(o => o.setName("image").setDescription("new PFP").setRequired(true)))
@@ -604,6 +628,17 @@ module.exports = {
             .addStringOption(o => o.setName("bio").setDescription("new bio").setRequired(false).setMaxLength(190))
             .addStringOption(o => o.setName("username").setDescription("new username").setRequired(false).setMaxLength(32))
             .addStringOption(o => o.setName("status").setDescription("new status text").setRequired(false)))
+        .addSubcommand(s =>
+          s.setName("reset").setDescription("clear saved force-customize profile fields")
+            .addStringOption(o => o.setName("what").setDescription("what to reset").setRequired(true)
+              .addChoices(
+                { name: "Avatar", value: "avatar" },
+                { name: "Banner", value: "banner" },
+                { name: "Bio", value: "bio" },
+                { name: "Username", value: "username" },
+                { name: "Status", value: "status" },
+                { name: "Everything", value: "all" }
+              )))
     ),
 
   async execute(interaction, client) {
