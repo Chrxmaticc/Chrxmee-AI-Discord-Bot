@@ -1,5 +1,7 @@
 const fs = require("fs");
 const path = require("path");
+const { BUILTIN_NAMES, runPrefixCommand } = require("../utils/prefixCommand");
+const { getAlias, ensureTables: ensureAliasTables } = require("../utils/aliases");
 
 const E = {
   success: "<:Verified_Icon:1527194184841167010>",
@@ -8,6 +10,79 @@ const E = {
   agree: "<:agreed:1525639597135237131>",
 };
 const APPEAL_LINK = "https://discord.gg/rTrJyPyayg";
+
+const GAME_GROUP_ALIASES = { duel: "duel", gamble: "gamble", bomb: "bomb", juul: "juul" };
+const GAME_DIRECT_ALIASES = { coinflip: "coinflip", dice: "dice", "8ball": "8ball" };
+
+function loadPrefixCommands(client) {
+  if (client.prefixCommands) return client.prefixCommands;
+  const commandsPath = path.join(__dirname, "..", "commands");
+  const commandFiles = fs.readdirSync(commandsPath).filter((file) => file.endsWith(".js"));
+  const commands = new Map();
+  for (const file of commandFiles) {
+    try {
+      const command = require(path.join(commandsPath, file));
+      if ("data" in command && "execute" in command) {
+        commands.set(command.data.name.toLowerCase(), command);
+      }
+    } catch {}
+  }
+  client.prefixCommands = commands;
+  return commands;
+}
+
+async function runBuiltin(commandName, message, client, pool) {
+  if (commandName === "ping") return message.reply(`${E.agree} pong!`);
+  if (commandName === "id") {
+    return message.reply(`${E.ai} client id: ${client.user.id}\ntag: ${client.user.tag}`);
+  }
+  if (commandName === "deploy") {
+    const allowedOwners = [process.env.OWNER_ID, process.env.OWNER_ID2].filter(Boolean);
+    if (!allowedOwners.includes(message.author.id)) {
+      return message.reply(`${E.error} owner only.`);
+    }
+
+    const { REST, Routes } = require("discord.js");
+    const fs = require("fs");
+    const path = require("path");
+
+    const commands = [];
+    const seen = new Set();
+    const duplicates = [];
+    const commandsPath = path.join(__dirname, "..", "commands");
+    const commandFiles = fs.readdirSync(commandsPath).filter((file) => file.endsWith(".js"));
+
+    for (const file of commandFiles) {
+      try {
+        const command = require(path.join(commandsPath, file));
+        if ("data" in command && "execute" in command) {
+          const name = command.data.name.toLowerCase();
+          if (seen.has(name)) {
+            duplicates.push(command.data.name);
+            continue;
+          }
+          seen.add(name);
+          commands.push(command.data.toJSON());
+        }
+      } catch (e) {
+        console.error(`skipped ${file}: ${e.message}`);
+      }
+    }
+
+    const rest = new REST({ version: "10" }).setToken(process.env.BOT_TOKEN);
+    try {
+      const registered = await rest.put(Routes.applicationCommands(client.user.id), { body: commands });
+      return message.reply(
+        `${E.success} registered **${registered.length}** slash commands.${
+          duplicates.length ? ` (skipped duplicates: ${duplicates.join(", ")})` : ""
+        }`
+      );
+    } catch (err) {
+      return message.reply(`${E.error} registration failed: ${err.message}`);
+    }
+  }
+  return null;
+}
 
 module.exports = {
   name: "messageCreate",
@@ -18,7 +93,7 @@ module.exports = {
     const pool = client.pool;
     const userId = message.author.id;
     const guildId = message.guildId;
-    
+
     // ─── SELF PREFIX (premium only) ───
     let selfPrefix = null;
     try {
@@ -44,7 +119,6 @@ module.exports = {
     // Determine which prefix to use: self prefix if available, else server prefix
     let prefix = selfPrefix || null;
 
-    // Server-specific prefix fallback
     if (!prefix && message.guild) {
       try {
         const res = await pool.query(
@@ -55,15 +129,17 @@ module.exports = {
       } catch {}
     }
 
-    // Default fallback
     if (!prefix) prefix = "!";
 
     if (!message.content.startsWith(prefix)) return;
 
-    const args = message.content.slice(prefix.length).trim().split(/ +/);
-    const commandName = args.shift()?.toLowerCase();
-    if (!commandName) return;
-    
+    const raw = message.content.slice(prefix.length).trim();
+    if (!raw) return;
+    const firstSpace = raw.search(/\s/);
+    const typedName = (firstSpace === -1 ? raw : raw.slice(0, firstSpace)).toLowerCase();
+    const restText = firstSpace === -1 ? "" : raw.slice(firstSpace).trim();
+    if (!typedName) return;
+
     // ─── WHITELIST OVERRIDE & BLACKLIST CHECK ───
     let isUserWhitelisted = false;
     let isServerWhitelisted = false;
@@ -83,12 +159,9 @@ module.exports = {
         isServerWhitelisted = serverWl.rows.length > 0;
       }
 
-      // If fully whitelisted, skip blacklist checks
-      const isFullyWhitelisted =
-        isUserWhitelisted && (guildId ? isServerWhitelisted : true);
+      const isFullyWhitelisted = isUserWhitelisted && (guildId ? isServerWhitelisted : true);
 
       if (!isFullyWhitelisted) {
-        // Check user blacklist
         if (!isUserWhitelisted) {
           const userBl = await pool.query(
             `SELECT reason FROM user_blacklist WHERE user_id = $1`,
@@ -104,7 +177,6 @@ module.exports = {
           }
         }
 
-        // Check server blacklist
         if (guildId && !isServerWhitelisted) {
           const serverBl = await pool.query(
             `SELECT reason FROM server_blacklist WHERE guild_id = $1`,
@@ -113,9 +185,7 @@ module.exports = {
           if (serverBl.rows[0]) {
             const reason = serverBl.rows[0].reason || "no reason provided";
             return message
-              .reply(
-                `${E.error} this server is blacklisted. reason: ${reason}. appeal at ${APPEAL_LINK}`
-              )
+              .reply(`${E.error} this server is blacklisted. reason: ${reason}. appeal at ${APPEAL_LINK}`)
               .catch(() => {});
           }
         }
@@ -124,109 +194,56 @@ module.exports = {
       console.error("blacklist/whitelist check in prefix failed:", err.message);
     }
 
-    // ─── DEDICATED PREFIX COMMANDS ───
-    if (commandName === "ping") return message.reply(`${E.agree} pong!`);
-    if (commandName === "id")
-      return message.reply(
-        `${E.ai} client id: ${client.user.id}\ntag: ${client.user.tag}`
-      );
+    // ─── RESOLVE COMMAND (built-in, alias, game shortcut) ───
+    const prefixCommands = loadPrefixCommands(client);
+    let command = null;
+    let commandName = typedName;
+    let builtinName = BUILTIN_NAMES.includes(typedName) ? typedName : null;
+    let forcedGroup = null;
+    let forcedSub = null;
 
-    if (commandName === "deploy") {
-      const allowedOwners = [process.env.OWNER_ID, process.env.OWNER_ID2].filter(Boolean);
-      if (!allowedOwners.includes(message.author.id))
-        return message.reply(`${E.error} owner only.`);
-
-      const { REST, Routes } = require("discord.js");
-      const fs = require("fs");
-      const path = require("path");
-
-      const commands = [];
-      const seen = new Set();
-      const duplicates = [];
-      const commandsPath = path.join(__dirname, "..", "commands");
-      const commandFiles = fs
-        .readdirSync(commandsPath)
-        .filter((file) => file.endsWith(".js"));
-
-      for (const file of commandFiles) {
+    if (!builtinName) {
+      command = prefixCommands.get(typedName) || null;
+      if (!command && (GAME_GROUP_ALIASES[typedName] || GAME_DIRECT_ALIASES[typedName])) {
+        command = prefixCommands.get("games") || null;
+        if (command) {
+          if (GAME_GROUP_ALIASES[typedName]) forcedGroup = GAME_GROUP_ALIASES[typedName];
+          else forcedSub = GAME_DIRECT_ALIASES[typedName];
+        }
+      }
+      if (!command && guildId) {
+        let target = null;
         try {
-          const command = require(path.join(commandsPath, file));
-          if ("data" in command && "execute" in command) {
-            const name = command.data.name.toLowerCase();
-            if (seen.has(name)) {
-              duplicates.push(command.data.name);
-              console.warn(
-                `⚠️ duplicate command name skipped: ${command.data.name} (from ${file})`
-              );
-              continue;
+          await ensureAliasTables(pool);
+          target = await getAlias(pool, guildId, typedName);
+        } catch (err) {
+          console.error("alias lookup failed:", err.message);
+        }
+        if (target) {
+          const cleanTarget = String(target).toLowerCase();
+          if (BUILTIN_NAMES.includes(cleanTarget)) {
+            builtinName = cleanTarget;
+          } else {
+            const aliased = prefixCommands.get(cleanTarget) || null;
+            if (aliased) {
+              command = aliased;
+              commandName = aliased.data.name.toLowerCase();
             }
-            seen.add(name);
-            commands.push(command.data.toJSON());
           }
-        } catch (e) {
-          console.error(`skipped ${file}: ${e.message}`);
         }
       }
+      if (command) commandName = command.data.name.toLowerCase();
+    }
 
-      const rest = new REST({ version: "10" }).setToken(process.env.BOT_TOKEN);
+    if (builtinName) {
       try {
-        const registered = await rest.put(
-          Routes.applicationCommands(client.user.id),
-          { body: commands }
-        );
-        return message.reply(
-          `${E.success} registered **${registered.length}** slash commands.${
-            duplicates.length
-              ? ` (skipped duplicates: ${duplicates.join(", ")})`
-              : ""
-          }`
-        );
+        return await runBuiltin(builtinName, message, client, pool);
       } catch (err) {
-        return message.reply(`${E.error} registration failed: ${err.message}`);
+        console.error(`prefix builtin error for ${builtinName}:`, err.message);
+        return message.reply(`${E.error} something went wrong with that prefix command.`).catch(() => {});
       }
     }
 
-    // ─── UNIVERSAL HANDLER FOR OTHER SLASH COMMANDS ───
-    if (!client.prefixCommands) {
-      const commandsPath = path.join(__dirname, "..", "commands");
-      const commandFiles = fs
-        .readdirSync(commandsPath)
-        .filter((file) => file.endsWith(".js"));
-      const commands = new Map();
-      for (const file of commandFiles) {
-        try {
-          const command = require(path.join(commandsPath, file));
-          if ("data" in command && "execute" in command) {
-            commands.set(command.data.name.toLowerCase(), command);
-          }
-        } catch {}
-      }
-      client.prefixCommands = commands;
-    }
-
-    const GAME_GROUP_ALIASES = { duel: "duel", gamble: "gamble", bomb: "bomb", juul: "juul" };
-    const GAME_DIRECT_ALIASES = { coinflip: "coinflip", dice: "dice", "8ball": "8ball" };
-    let command = client.prefixCommands.get(commandName);
-    let gameGroup = null;
-    let gameSubcommand = null;
-    if (!command && (GAME_GROUP_ALIASES[commandName] || GAME_DIRECT_ALIASES[commandName])) {
-      command = client.prefixCommands.get("games");
-      if (command) {
-        if (GAME_GROUP_ALIASES[commandName]) {
-          gameGroup = GAME_GROUP_ALIASES[commandName];
-          gameSubcommand = args.shift() || null;
-        } else {
-          gameSubcommand = GAME_DIRECT_ALIASES[commandName];
-        }
-      }
-    } else if (command && commandName === "games") {
-      if (GAME_GROUP_ALIASES[args[0]]) {
-        gameGroup = args.shift();
-        gameSubcommand = args.shift() || null;
-      } else {
-        gameSubcommand = args.shift() || null;
-      }
-    }
     if (!command) return;
 
     // ─── COMMAND ACCESS CHECK (per-server, with reasons) ───
@@ -275,66 +292,23 @@ module.exports = {
       }
     }
 
-    // ─── FAKE INTERACTION ───
-    const interaction = {
-      user: message.author,
-      member: message.member,
-      guild: message.guild,
-      channel: message.channel,
-      client: client,
-      guildId: message.guildId,
-      channelId: message.channelId,
-      isButton: () => false,
-      deferReply: async () => {},
-      reply: async (options) => {
-        if (typeof options === "string") return message.reply(options);
-        if (options && options.embeds)
-          return message.reply({ embeds: options.embeds });
-        if (options && options.content) return message.reply(options.content);
-        if (options && options.embeds && options.content)
-          return message.reply({ content: options.content, embeds: options.embeds });
-        return message.reply(`${E.error} done.`);
-      },
-      followUp: async (options) => {
-        if (typeof options === "string") return message.channel.send(options);
-        if (options && options.embeds)
-          return message.channel.send({ embeds: options.embeds });
-        if (options && options.content)
-          return message.channel.send(options.content);
-        if (options && options.embeds && options.content)
-          return message.channel.send({
-            content: options.content,
-            embeds: options.embeds,
-          });
-        return message.channel.send(`${E.error} done.`);
-      },
-      editReply: async (options) => {
-        if (typeof options === "string") return message.reply(options);
-        if (options && options.embeds)
-          return message.reply({ embeds: options.embeds });
-        if (options && options.content) return message.reply(options.content);
-        if (options && options.embeds && options.content)
-          return message.reply({ content: options.content, embeds: options.embeds });
-        return message.reply(`${E.error} done.`);
-      },
-      options: {
-        getSubcommandGroup: () => gameGroup,
-        getSubcommand: () => gameSubcommand || args[0] || null,
-        getString: () => args.join(" ") || null,
-        getInteger: () => { const last = args[args.length - 1]; const value = parseInt(last); return Number.isFinite(value) ? value : null; },
-        getBoolean: () => args[0] === "true",
-        getUser: () => message.mentions.users.first() || null,
-        getChannel: () => message.mentions.channels.first() || null,
-        getRole: () => message.mentions.roles.first() || null,
-        getAttachment: () => message.attachments.first() || null,
-        getNumber: () => parseFloat(args.join(" ")) || null,
-      },
-    };
-
+    // ─── RUN THROUGH THE UNIVERSAL PREFIX HANDLER ───
     try {
-      await command.execute(interaction, client);
+      const result = await runPrefixCommand({
+        client,
+        message,
+        command,
+        displayName: typedName,
+        parseText: restText,
+        forcedGroup,
+        forcedSub,
+        prefix,
+      });
+      if (result?.message) {
+        return message.reply(result.message).catch(() => {});
+      }
     } catch (err) {
-      console.error(`prefix execution error for ${commandName}:`, err.message);
+      console.error(`prefix execution error for ${typedName}:`, err.message);
       message
         .reply(`${E.error} something went wrong with that prefix command.`)
         .catch(() => {});

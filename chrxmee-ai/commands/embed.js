@@ -331,6 +331,135 @@ function stateToKeyValue(state) {
   return lines.join('\n');
 }
 
+/* ═══════════════ components v2 code ═══════════════ */
+const V2_GUIDE = [
+  '# chromed components v2 code — every line optional',
+  'color: #5b7fd4',
+  'title: welcome!',
+  "text: hey everyone! glad you're here.",
+  'section: **rules** | thumbnail: https://example.com/thumb.png',
+  'section: **join us** | button: discord | https://discord.gg/rTrJyPyayg',
+  'separator: large',
+  'field: roles | grab roles in #roles',
+  'gallery: https://example.com/banner.png | https://example.com/banner2.png',
+  'button: site | https://chromed.bot',
+].join('\n');
+
+function parseV2Code(code) {
+  const lines = String(code || '').split('\n').map(l => l.replace(/\s+$/, '')).filter(l => l.trim() && !l.trim().startsWith('//'));
+  const containers = [];
+  let current = null;
+  let pendingButtons = [];
+  const unescape = (s) => String(s).replace(/\\n/g, '\n');
+
+  const flushButtons = () => {
+    if (!pendingButtons.length) return;
+    if (!current) {
+      current = new ContainerBuilder();
+      containers.push(current);
+    }
+    for (let i = 0; i < pendingButtons.length; i += 5) {
+      const row = new ActionRowBuilder();
+      for (const b of pendingButtons.slice(i, i + 5)) {
+        row.addComponents(new ButtonBuilder().setLabel(String(b.label).slice(0, 80)).setURL(b.url).setStyle(ButtonStyle.Link));
+      }
+      current.addActionRowComponents(row);
+    }
+    pendingButtons = [];
+  };
+  const newContainer = (color) => {
+    if (current) flushButtons();
+    current = new ContainerBuilder();
+    if (color !== undefined && color !== null) current.setAccentColor(color);
+    containers.push(current);
+  };
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    const idx = line.indexOf(':');
+    const key = (idx === -1 ? line : line.slice(0, idx)).trim().toLowerCase();
+    const value = idx === -1 ? '' : line.slice(idx + 1).trim();
+
+    if (key === 'color' || key === 'accent' || key === 'accent_color') {
+      const c = parseColor(value);
+      if (c === null) return { error: `bad color: \`${value}\`` };
+      newContainer(c);
+    } else if (key === 'container' || key === 'newcontainer' || key === 'new') {
+      const c = value ? parseColor(value) : null;
+      if (value && c === null) return { error: `bad color: \`${value}\`` };
+      newContainer(c === null ? undefined : c);
+    } else if (key === 'text' || key === 'desc' || key === 'description') {
+      if (!current) newContainer();
+      current.addTextDisplayComponents(new TextDisplayBuilder().setContent(unescape(value) || '\u200b'));
+    } else if (key === 'title') {
+      if (!current) newContainer();
+      current.addTextDisplayComponents(new TextDisplayBuilder().setContent(`## ${unescape(value)}`));
+    } else if (key === 'field') {
+      if (!current) newContainer();
+      const [name, ...rest] = value.split('|');
+      current.addTextDisplayComponents(new TextDisplayBuilder().setContent(`**${(name || '').trim()}**\n${unescape(rest.join('|').trim())}`));
+    } else if (key === 'section') {
+      if (!current) newContainer();
+      const parts = value.split('|').map(p => p.trim());
+      const text = parts.shift() || '';
+      if (!text) return { error: 'section needs text before the `|`' };
+      let thumbUrl = null;
+      let btnLabel = null;
+      let btnUrl = null;
+      for (let i = 0; i < parts.length; i++) {
+        const part = parts[i];
+        const tm = part.match(/^(?:thumb|thumbnail)\s*:\s*(.+)$/i);
+        if (tm) { thumbUrl = tm[1].trim(); continue; }
+        const bm = part.match(/^button\s*:\s*(.+)$/i);
+        if (bm) {
+          btnLabel = bm[1].trim();
+          if (parts[i + 1] && /^https?:\/\//i.test(parts[i + 1])) { btnUrl = parts[i + 1].trim(); i += 1; }
+          continue;
+        }
+        if (/^https?:\/\//i.test(part)) {
+          if (btnLabel && !btnUrl) btnUrl = part;
+          else if (!thumbUrl) thumbUrl = part;
+        }
+      }
+      if (thumbUrl && !/^https?:\/\//i.test(thumbUrl)) return { error: 'section thumbnail needs an http(s) url' };
+      if (btnLabel) {
+        if (!btnUrl || !/^https?:\/\//i.test(btnUrl)) return { error: 'section button needs `label | https://url`' };
+        if (thumbUrl) return { error: 'a section can have a thumbnail or a button, not both' };
+      }
+      if (!thumbUrl && !btnLabel) return { error: 'section needs `| thumbnail: url` or `| button: label | url`' };
+      const section = new SectionBuilder().addTextDisplayComponents(new TextDisplayBuilder().setContent(unescape(text)));
+      if (thumbUrl) section.setThumbnailAccessory(new ThumbnailBuilder().setURL(thumbUrl));
+      else section.setButtonAccessory(new ButtonBuilder().setLabel(btnLabel.slice(0, 80)).setURL(btnUrl).setStyle(ButtonStyle.Link));
+      current.addSectionComponents(section);
+    } else if (key === 'separator' || key === 'divider') {
+      if (!current) newContainer();
+      const v = value.toLowerCase();
+      const sep = new SeparatorBuilder()
+        .setDivider(!(v === 'false' || v === 'off' || v === 'none' || v === 'hidden'))
+        .setSpacing(v === 'large' || v === 'big' ? SeparatorSpacingSize.Large : SeparatorSpacingSize.Small);
+      current.addSeparatorComponents(sep);
+    } else if (key === 'gallery' || key === 'image' || key === 'images') {
+      if (!current) newContainer();
+      const urls = value.split('|').map(s => s.trim()).filter(u => /^https?:\/\//i.test(u)).slice(0, 10);
+      if (!urls.length) return { error: 'gallery needs at least one http(s) image url' };
+      const gallery = new MediaGalleryBuilder();
+      for (const u of urls) gallery.addItems(new MediaGalleryItemBuilder().setURL(u));
+      current.addMediaGalleryComponents(gallery);
+    } else if (key === 'button') {
+      if (!current) newContainer();
+      const [label, url] = value.split('|').map(s => s.trim());
+      if (!label || !url || !/^https?:\/\//i.test(url)) return { error: 'button needs `label | https://url`' };
+      pendingButtons.push({ label, url });
+    } else {
+      return { error: `unknown v2 line: \`${key}\`` };
+    }
+  }
+  if (current) flushButtons();
+  const filled = containers.filter(c => Array.isArray(c.components) && c.components.length > 0);
+  if (!filled.length) return { error: 'nothing to send. add a text, title, section, gallery or button line.' };
+  return { containers: filled };
+}
+
 /* ═══════════════ module ═══════════════ */
 module.exports = {
   data: new SlashCommandBuilder()
@@ -338,6 +467,10 @@ module.exports = {
     .setDescription('create and manage embeds')
 
     .addSubcommand(s => s.setName('builder').setDescription('interactive embed builder with live preview'))
+
+    .addSubcommand(s => s.setName('v2').setDescription('send a components v2 message (text, sections, thumbnails, galleries, buttons)')
+      .addStringOption(o => o.setName('code').setDescription('components v2 code (leave empty for a template)'))
+      .addChannelOption(o => o.setName('channel').setDescription('channel to send in').addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement)))
 
     .addSubcommand(s => s.setName('quick').setDescription('send an embed in one command')
       .addStringOption(o => o.setName('title').setDescription('title'))
@@ -923,6 +1056,40 @@ module.exports = {
         builderMsg.edit({ components: [] }).catch(() => {});
       });
       return;
+    }
+
+    /* ═══════════════ components v2 ═══════════════ */
+    if (sub === 'v2') {
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      const code = interaction.options.getString('code');
+      if (!code || !code.trim()) {
+        return interaction.editReply({
+          components: [new ContainerBuilder()
+            .setAccentColor(COLORS.default)
+            .addTextDisplayComponents(new TextDisplayBuilder().setContent(`## ${E.settings} components v2`))
+            .addTextDisplayComponents(new TextDisplayBuilder().setContent('send a components v2 message: containers, text displays, sections with a thumbnail or button, separators, galleries and button rows.'))
+            .addSeparatorComponents(new SeparatorBuilder().setDivider(true).setSpacing(SeparatorSpacingSize.Small))
+            .addTextDisplayComponents(new TextDisplayBuilder().setContent(`\`\`\`\n${V2_GUIDE}\n\`\`\``))
+            .addTextDisplayComponents(new TextDisplayBuilder().setContent('-# run `/embed v2 code:<lines>` to send it. `color:` starts a new container. `text:` and `section:` support `\\n` for a new line.'))],
+          flags: V2_E,
+        });
+      }
+      let parsed;
+      try {
+        parsed = parseV2Code(code);
+      } catch (err) {
+        parsed = { error: `bad v2 code: ${String(err.message).slice(0, 100)}` };
+      }
+      if (parsed.error) {
+        return interaction.editReply({ components: [errBox(parsed.error)], flags: V2_E });
+      }
+      const channel = interaction.options.getChannel('channel') || interaction.channel;
+      try {
+        await channel.send({ components: parsed.containers, flags: V2 });
+        return interaction.editReply({ components: [okBox(`components v2 message sent to ${channel}.`)], flags: V2_E });
+      } catch (err) {
+        return interaction.editReply({ components: [errBox(`failed: ${String(err.message).slice(0, 100)}`)], flags: V2_E });
+      }
     }
 
     /* ═══════════════ quick ═══════════════ */

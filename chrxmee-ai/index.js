@@ -973,6 +973,56 @@ await pgClient.query(`
 console.log("✅ ticket_pending table ready");
 
 await pgClient.query(`
+  CREATE TABLE IF NOT EXISTS report_settings (
+    guild_id BIGINT PRIMARY KEY,
+    channel_id BIGINT,
+    enabled BOOLEAN DEFAULT TRUE,
+    ticket_enabled BOOLEAN DEFAULT TRUE,
+    ticket_category_id TEXT,
+    types_seeded BOOLEAN DEFAULT FALSE,
+    updated_at TIMESTAMP DEFAULT NOW()
+  );
+  ALTER TABLE report_settings ADD COLUMN IF NOT EXISTS ticket_category_id TEXT;
+  ALTER TABLE report_settings ADD COLUMN IF NOT EXISTS types_seeded BOOLEAN DEFAULT FALSE;
+
+  CREATE TABLE IF NOT EXISTS report_types (
+    id SERIAL PRIMARY KEY,
+    guild_id BIGINT NOT NULL,
+    name TEXT NOT NULL,
+    description TEXT,
+    ping_role_id BIGINT,
+    created_at TIMESTAMP DEFAULT NOW(),
+    UNIQUE (guild_id, name)
+  );
+
+  CREATE TABLE IF NOT EXISTS reports (
+    id SERIAL PRIMARY KEY,
+    guild_id BIGINT NOT NULL,
+    reporter_id BIGINT NOT NULL,
+    reported_user_id BIGINT,
+    type TEXT DEFAULT 'general',
+    reason TEXT,
+    message_link TEXT,
+    message_snippet TEXT,
+    status TEXT DEFAULT 'open',
+    ticket_channel_id BIGINT,
+    created_at TIMESTAMP DEFAULT NOW()
+  );
+  ALTER TABLE reports ADD COLUMN IF NOT EXISTS message_snippet TEXT;
+  ALTER TABLE reports ADD COLUMN IF NOT EXISTS ticket_channel_id BIGINT;
+
+  CREATE TABLE IF NOT EXISTS command_aliases (
+    guild_id BIGINT NOT NULL,
+    alias TEXT NOT NULL,
+    command_name TEXT NOT NULL,
+    created_by BIGINT,
+    created_at TIMESTAMP DEFAULT NOW(),
+    PRIMARY KEY (guild_id, alias)
+  )
+`);
+console.log("✅ report and alias tables ready");
+
+await pgClient.query(`
   CREATE TABLE IF NOT EXISTS music_settings (
     guild_id TEXT PRIMARY KEY,
     dj_enabled BOOLEAN DEFAULT FALSE,

@@ -22,13 +22,13 @@ const MODULES = {
   customization: {
     label: "Customization",
     emoji: "<:Settings:1525601248278216725>",
-    commands: ["customize", "embed", "customcmd"],
+    commands: ["customize", "embed", "customcmd", "alias"],
     color: 0xff69b4
   },
   moderation: {
     label: "Moderation",
     emoji: "<:Admin_Badge:1527194281234665622>",
-    commands: ["antinuke", "staff", "pingprotection", "shadow-logs", "givelogs", "keyword-responder", "uwuify", "say", "snipe"],
+    commands: ["antinuke", "staff", "pingprotection", "shadow-logs", "givelogs", "keyword-responder", "uwuify", "say", "snipe", "report", "reports"],
     color: 0xff0000
   },
   utility: {

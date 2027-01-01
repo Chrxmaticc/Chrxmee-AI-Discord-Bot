@@ -50,6 +50,12 @@ Set `NODE_ENV=production` or an HTTPS `DASHBOARD_BASE_URL` so session cookies us
 - `/games` is the minigame hub: `gamble` (coinflip, slots, blackjack, and other casino games using `gamble_wallet`), `duel` (challenges, gear, stats, debt), `bomb`, `juul`, `connect-four`, `coinflip`, `dice`, and `8ball`. Connect Four runs in memory and expires after 60 seconds of inactivity. Old prefix names like `!duel`, `!gamble`, `!bomb`, `!juul`, `!coinflip`, `!dice`, and `!8ball` still route to `/games`.
 - Global commands are kept at or below Discord's 100-command cap; `deploy-commands.js` refuses to run if the limit is exceeded.
 
+### Prefix commands, aliases, reports, and Components V2
+- Every slash command also works from chat with the server prefix (default `!`; change it with `/prefix set`). Subcommands, groups, and options work by position or by name (`!embed quick title: hello desc: world`); missing or invalid options reply with usage.
+- `/alias add command:ask alias:a` makes `!a hello!` run the same as `!ask hello!`. `/alias remove` and `/alias list` manage aliases. Aliases are per server and need Manage Server.
+- `/report reason:... [user] [type] [message]` sends a report to the channel set with `/reports channel #channel`. `/reports ping type:user role:@Staff` sets the ping role for a report type; `/reports type-add`, `type-remove`, `types`, `toggle`, `tickets enabled:true category_id:...`, and `settings` manage the rest. When report tickets are on and tickets are set up, the reporter and staff can press "open a ticket" on the report.
+- `/embed v2 code:<lines>` sends a Components V2 message with `color`, `title`, `text`, `field`, `section` (thumbnail or link button), `separator`, `gallery`, and `button` lines. Run it with no code to see the template. Other `/embed` subcommands also send Components V2 containers.
+
 ## External Dependencies
 
 ### Third-Party Services
