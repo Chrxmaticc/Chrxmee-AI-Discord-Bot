@@ -1,17 +1,39 @@
 // utils/preferences.js
-// Per-user reply preferences: embed colour, embed style (cubed / circular /
-// text), AI embed toggle, temperature, media consent and private replies.
+// Per-user reply preferences: embed colour, embed style (default / cubed /
+// circular / text), calm yes-no colours, AI embed toggle, temperature, media
+// consent and private replies.
+//
+// "circular" renders replies as rounded Components V2 boxes with a color bar
+// (like the rounded embed style in Discord), instead of normal embeds.
 // Preferences are applied to command replies by wrapping interaction methods.
 
-const { EmbedBuilder, MessageFlags } = require("discord.js");
+const {
+  EmbedBuilder, MessageFlags,
+  ContainerBuilder, TextDisplayBuilder, SectionBuilder, ThumbnailBuilder,
+  MediaGalleryBuilder, MediaGalleryItemBuilder, ActionRowBuilder,
+} = require("discord.js");
 
 const ensured = new WeakSet();
 
+const V2 = MessageFlags.IsComponentsV2;
+
 const STYLES = ["default", "cubed", "circular", "text"];
+
+// calm colors for yes / no replies
+const CALM_GREEN = 0x8fc866;
+const CALM_RED = 0xe57373;
+
+const YES_COLORS = new Set([
+  0x57f287, 0x00ff00, 0x22c55e, 0x2ecc71, 0x00c853, 0x4caf50, 0x28a745, CALM_GREEN,
+]);
+const NO_COLORS = new Set([
+  0xff3b3b, 0xff0000, 0xef4444, 0xed4245, 0xdc2626, 0xb91c1c, 0xff4444, 0xff4d4d, 0xd9534f, CALM_RED,
+]);
 
 const DEFAULT_PREFERENCES = Object.freeze({
   embedColor: null,
   embedStyle: "default",
+  statusColors: true,
   aiEmbed: false,
   temperature: 0.75,
   mediaConsent: false,
@@ -20,7 +42,6 @@ const DEFAULT_PREFERENCES = Object.freeze({
 
 const FRAMES = {
   cubed: { tl: "┌", tr: "┐", bl: "└", br: "┘", mark: "▣" },
-  circular: { tl: "╭", tr: "╮", bl: "╰", br: "╯", mark: "◉" },
 };
 
 async function ensureTables(pool) {
@@ -30,6 +51,7 @@ async function ensureTables(pool) {
       user_id BIGINT PRIMARY KEY,
       embed_color TEXT,
       embed_style TEXT DEFAULT 'default',
+      status_colors BOOLEAN DEFAULT TRUE,
       ai_embed BOOLEAN DEFAULT FALSE,
       temperature REAL DEFAULT 0.75,
       media_consent BOOLEAN DEFAULT FALSE,
@@ -38,6 +60,7 @@ async function ensureTables(pool) {
     );
     ALTER TABLE user_preferences ADD COLUMN IF NOT EXISTS embed_color TEXT;
     ALTER TABLE user_preferences ADD COLUMN IF NOT EXISTS embed_style TEXT DEFAULT 'default';
+    ALTER TABLE user_preferences ADD COLUMN IF NOT EXISTS status_colors BOOLEAN DEFAULT TRUE;
     ALTER TABLE user_preferences ADD COLUMN IF NOT EXISTS ai_embed BOOLEAN DEFAULT FALSE;
     ALTER TABLE user_preferences ADD COLUMN IF NOT EXISTS temperature REAL DEFAULT 0.75;
     ALTER TABLE user_preferences ADD COLUMN IF NOT EXISTS media_consent BOOLEAN DEFAULT FALSE;
@@ -79,6 +102,7 @@ function rowToPreferences(row) {
   return {
     embedColor: normalizeHex(row.embed_color),
     embedStyle: STYLES.includes(row.embed_style) ? row.embed_style : "default",
+    statusColors: row.status_colors === null || row.status_colors === undefined ? true : Boolean(row.status_colors),
     aiEmbed: Boolean(row.ai_embed),
     temperature: Number.isFinite(temp) ? Math.min(2, Math.max(0.1, temp)) : 0.75,
     mediaConsent: Boolean(row.media_consent),
@@ -91,7 +115,7 @@ async function getPreferences(pool, userId) {
   try {
     await ensureTables(pool);
     const res = await pool.query(
-      `SELECT embed_color, embed_style, ai_embed, temperature, media_consent, private_replies
+      `SELECT embed_color, embed_style, status_colors, ai_embed, temperature, media_consent, private_replies
        FROM user_preferences WHERE user_id = $1`,
       [String(userId)]
     );
@@ -115,6 +139,7 @@ async function setPreferences(pool, userId, patch = {}) {
   const next = {
     embedColor: hex,
     embedStyle: style,
+    statusColors: merged.statusColors !== false,
     aiEmbed: Boolean(merged.aiEmbed),
     temperature: temp,
     mediaConsent: Boolean(merged.mediaConsent),
@@ -122,12 +147,15 @@ async function setPreferences(pool, userId, patch = {}) {
   };
   await pool.query(
     `INSERT INTO user_preferences
-       (user_id, embed_color, embed_style, ai_embed, temperature, media_consent, private_replies, updated_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
+       (user_id, embed_color, embed_style, status_colors, ai_embed, temperature, media_consent, private_replies, updated_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
      ON CONFLICT (user_id) DO UPDATE SET
-       embed_color = $2, embed_style = $3, ai_embed = $4, temperature = $5,
-       media_consent = $6, private_replies = $7, updated_at = NOW()`,
-    [String(userId), next.embedColor, next.embedStyle, next.aiEmbed, next.temperature, next.mediaConsent, next.privateReplies]
+       embed_color = $2, embed_style = $3, status_colors = $4, ai_embed = $5, temperature = $6,
+       media_consent = $7, private_replies = $8, updated_at = NOW()`,
+    [
+      String(userId), next.embedColor, next.embedStyle, next.statusColors, next.aiEmbed,
+      next.temperature, next.mediaConsent, next.privateReplies,
+    ]
   );
   return next;
 }
@@ -143,6 +171,47 @@ async function hasMediaConsent(pool, userId) {
   const prefs = await getPreferences(pool, userId);
   return prefs.mediaConsent === true;
 }
+
+/* ─────────────── colors ─────────────── */
+
+function parseColor(value) {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "number" && Number.isFinite(value)) return value & 0xffffff;
+  const s = String(value).trim();
+  if (/^#?[0-9a-f]{6}$/i.test(s)) return parseInt(s.replace("#", ""), 16);
+  return null;
+}
+
+function classifyColor(value) {
+  const color = parseColor(value);
+  if (color === null) return "other";
+  if (YES_COLORS.has(color)) return "yes";
+  if (NO_COLORS.has(color)) return "no";
+  return "other";
+}
+
+function customColorOf(prefs) {
+  if (!prefs || !prefs.embedColor) return null;
+  const color = parseInt(prefs.embedColor, 16);
+  return Number.isFinite(color) ? color : null;
+}
+
+// calm yes/no colors win while the setting is on.
+// when it is off, the custom embed color always wins.
+function resolveColor(original, prefs) {
+  const custom = customColorOf(prefs);
+  const kind = classifyColor(original);
+  const calmOn = !prefs || prefs.statusColors !== false;
+  if (kind === "yes" || kind === "no") {
+    if (calmOn) return kind === "yes" ? CALM_GREEN : CALM_RED;
+    if (custom !== null) return custom;
+    return parseColor(original);
+  }
+  if (custom !== null) return custom;
+  return parseColor(original);
+}
+
+/* ─────────────── embeds ─────────────── */
 
 function toEmbedData(embed) {
   if (!embed) return null;
@@ -178,14 +247,14 @@ function decorateEmbed(embed, prefs) {
     return embed;
   }
 
-  if (prefs.embedColor) {
-    const color = parseInt(prefs.embedColor, 16);
-    if (Number.isFinite(color)) next.setColor(color);
+  const color = resolveColor(data.color, prefs);
+  if (color !== null) {
+    try { next.setColor(color); } catch {}
   }
 
   const style = prefs.embedStyle;
-  if (style === "cubed" || style === "circular") {
-    const frame = FRAMES[style];
+  if (style === "cubed") {
+    const frame = FRAMES.cubed;
     if (data.title) {
       const cleanTitle = String(data.title).replace(/^[▣◉]\s*/, "");
       next.setTitle(`${frame.mark} ${cleanTitle}`.slice(0, 256));
@@ -203,45 +272,288 @@ function decorateEmbed(embed, prefs) {
   return next;
 }
 
+/* ─────────────── components v2 containers ─────────────── */
+
+function toJSONSafe(component) {
+  if (!component) return null;
+  try {
+    return typeof component.toJSON === "function" ? component.toJSON() : component;
+  } catch {
+    return null;
+  }
+}
+
+function isContainer(component) {
+  const json = toJSONSafe(component);
+  return Boolean(json && json.type === 17);
+}
+
+function recolorContainer(component, prefs) {
+  const json = toJSONSafe(component);
+  if (!json || json.type !== 17) return component;
+  const color = resolveColor(json.accent_color, prefs);
+  if (color === null || color === json.accent_color) return component;
+  try {
+    return new ContainerBuilder({ ...json, accent_color: color });
+  } catch {
+    return component;
+  }
+}
+
+function textFromNode(node) {
+  if (!node) return [];
+  if (Array.isArray(node)) return node.flatMap(textFromNode);
+  const parts = [];
+  if (node.type === 10) {
+    if (node.content) parts.push(String(node.content));
+  } else if (node.type === 12) {
+    for (const item of node.items || []) {
+      if (item?.media?.url) parts.push(String(item.media.url));
+    }
+  } else if (Array.isArray(node.components) && node.type !== 1) {
+    parts.push(...textFromNode(node.components));
+  }
+  return parts;
+}
+
+function actionRowsFromContainer(json) {
+  const rows = [];
+  for (const child of json.components || []) {
+    if (child && child.type === 1) {
+      try { rows.push(new ActionRowBuilder(child)); } catch {}
+    }
+  }
+  return rows;
+}
+
+const MAX_TEXT = 3900;
+
+function chunkText(text, limit = MAX_TEXT) {
+  const s = String(text ?? "");
+  if (!s) return [];
+  if (s.length <= limit) return [s];
+  const chunks = [];
+  let rest = s;
+  while (rest.length > limit) {
+    let cut = rest.lastIndexOf("\n", limit);
+    if (cut < limit * 0.5) cut = limit;
+    chunks.push(rest.slice(0, cut));
+    rest = rest.slice(cut).replace(/^\n/, "");
+  }
+  if (rest) chunks.push(rest);
+  return chunks;
+}
+
+function packBlocks(blocks) {
+  const out = [];
+  let cur = "";
+  for (const raw of blocks) {
+    const block = String(raw ?? "").trim();
+    if (!block) continue;
+    if (block.length > MAX_TEXT) {
+      if (cur) { out.push(cur); cur = ""; }
+      out.push(...chunkText(block));
+      continue;
+    }
+    if (!cur) { cur = block; continue; }
+    if (cur.length + 2 + block.length <= MAX_TEXT) cur += `\n\n${block}`;
+    else { out.push(cur); cur = block; }
+  }
+  if (cur) out.push(cur);
+  return out;
+}
+
+function isMediaUrl(url) {
+  return typeof url === "string" && (/^https?:\/\//i.test(url) || url.startsWith("attachment://"));
+}
+
+function addTextDisplay(container, text) {
+  for (const chunk of chunkText(text)) {
+    if (!chunk.trim()) continue;
+    try { container.addTextDisplayComponents(new TextDisplayBuilder().setContent(chunk)); } catch {}
+  }
+}
+
+// turns one embed into a rounded container with an accent color bar
+function buildContainerFromEmbed(embed, prefs, leadingText) {
+  const data = toEmbedData(embed);
+  if (!data) return null;
+  const container = new ContainerBuilder();
+  const color = resolveColor(data.color, prefs);
+  if (color !== null) {
+    try { container.setAccentColor(color); } catch {}
+  }
+
+  const blocks = [];
+  if (leadingText) blocks.push(String(leadingText));
+  if (data.author?.name) blocks.push(`-# ${data.author.name}`);
+  if (data.title) {
+    blocks.push(`## ${data.title}${data.url ? `\n-# ${data.url}` : ""}`);
+  } else if (data.url) {
+    blocks.push(`-# ${data.url}`);
+  }
+  if (data.description) blocks.push(String(data.description));
+  for (const field of data.fields || []) {
+    if (field && (field.name || field.value)) blocks.push(`**${field.name || ""}**\n${field.value || ""}`);
+  }
+  if (data.footer?.text) blocks.push(`-# ${data.footer.text}`);
+  if (data.timestamp) {
+    const ms = new Date(data.timestamp).getTime();
+    if (Number.isFinite(ms)) blocks.push(`-# <t:${Math.floor(ms / 1000)}:f>`);
+  }
+
+  const chunks = packBlocks(blocks);
+  const thumbUrl = data.thumbnail?.url;
+  let start = 0;
+  if (isMediaUrl(thumbUrl) && chunks.length) {
+    try {
+      container.addSectionComponents(
+        new SectionBuilder()
+          .addTextDisplayComponents(new TextDisplayBuilder().setContent(chunks[0]))
+          .setThumbnailAccessory(new ThumbnailBuilder().setURL(thumbUrl))
+      );
+      start = 1;
+    } catch { start = 0; }
+  }
+  for (let i = start; i < chunks.length; i++) addTextDisplay(container, chunks[i]);
+
+  const imageUrl = data.image?.url;
+  if (isMediaUrl(imageUrl)) {
+    try {
+      container.addMediaGalleryComponents(
+        new MediaGalleryBuilder().addItems(new MediaGalleryItemBuilder().setURL(imageUrl))
+      );
+    } catch {}
+  }
+
+  if (!(container.toJSON().components || []).length) {
+    addTextDisplay(container, "\u200b");
+  }
+  return container;
+}
+
+function buildTextContainer(content, prefs) {
+  const container = new ContainerBuilder();
+  const color = resolveColor(0x5b7fd4, prefs);
+  if (color !== null) {
+    try { container.setAccentColor(color); } catch {}
+  }
+  addTextDisplay(container, content);
+  if (!(container.toJSON().components || []).length) addTextDisplay(container, "\u200b");
+  return container;
+}
+
+/* ─────────────── payload transform ─────────────── */
+
+function flagsToNumber(flags) {
+  if (flags === undefined || flags === null) return 0;
+  if (Array.isArray(flags)) return flags.reduce((a, b) => a | Number(b || 0), 0);
+  return Number(flags) || 0;
+}
+
 function applyPayloadPreferences(payload, prefs, options = {}) {
   if (!prefs) return payload;
   const privateOn = Boolean(options.allowPrivate && prefs.privateReplies);
 
-  if (typeof payload === "string") {
-    return privateOn ? { content: payload, flags: MessageFlags.Ephemeral } : payload;
-  }
+  if (typeof payload === "string") payload = { content: payload };
   if (!payload || typeof payload !== "object") return payload;
   const proto = Object.getPrototypeOf(payload);
   if (proto !== Object.prototype && proto !== null) return payload;
 
   const style = STYLES.includes(prefs.embedStyle) ? prefs.embedStyle : "default";
   const next = { ...payload };
+  const hadFlags = next.flags !== undefined;
+  let flags = flagsToNumber(next.flags);
 
-  if (Array.isArray(next.embeds) && next.embeds.length) {
-    if (style === "text") {
-      const parts = [];
-      if (next.content) parts.push(String(next.content));
-      for (const embed of next.embeds) {
-        const text = embedToText(embed);
-        if (text) parts.push(text);
+  /* existing Components V2 containers */
+  const containers = [];
+  const actionRows = [];
+  const extracted = [];
+  if (Array.isArray(next.components)) {
+    for (const comp of next.components) {
+      if (isContainer(comp)) {
+        const json = toJSONSafe(comp);
+        if (style === "text") {
+          extracted.push(...textFromNode(json).filter(Boolean));
+          actionRows.push(...actionRowsFromContainer(json));
+        } else {
+          containers.push(recolorContainer(comp, prefs));
+        }
+      } else if (comp) {
+        actionRows.push(comp);
       }
-      next.content = parts.join("\n\n").slice(0, 2000);
-      delete next.embeds;
-    } else {
-      try {
-        next.embeds = next.embeds.map((embed) => decorateEmbed(embed, prefs));
-      } catch {}
     }
   }
 
-  if (privateOn) {
-    let num = 0;
-    if (Array.isArray(next.flags)) num = next.flags.reduce((a, b) => a | Number(b || 0), 0);
-    else if (next.flags !== undefined) num = Number(next.flags) || 0;
-    if (next.ephemeral) num |= MessageFlags.Ephemeral;
-    num |= MessageFlags.Ephemeral;
-    next.flags = num;
+  const embeds = Array.isArray(next.embeds) ? next.embeds : [];
+  const content = typeof next.content === "string" ? next.content : "";
+  const isPoll = Boolean(next.poll);
+
+  if (style === "text") {
+    const parts = [];
+    if (content) parts.push(content);
+    if (!isPoll) {
+      for (const embed of embeds) {
+        const text = embedToText(embed);
+        if (text) parts.push(text);
+      }
+    }
+    for (const text of extracted) if (text) parts.push(text);
+    const joined = parts.filter(Boolean).join("\n\n");
+    if (joined) next.content = joined.slice(0, 2000);
+    else delete next.content;
+    delete next.embeds;
+    flags &= ~V2;
+    if (actionRows.length) next.components = actionRows;
+    else if (Array.isArray(next.components)) delete next.components;
+  } else if (style === "circular" && !isPoll) {
+    const newContainers = [];
+    let converted = false;
+    if (embeds.length) {
+      embeds.forEach((embed, index) => {
+        const made = buildContainerFromEmbed(embed, prefs, index === 0 ? content : "");
+        if (made) {
+          newContainers.push(made);
+          converted = true;
+        }
+      });
+    }
+
+    if (!embeds.length || converted) {
+      if (!converted && content) {
+        newContainers.push(buildTextContainer(content, prefs));
+      }
+      const allComponents = [...newContainers, ...containers, ...actionRows];
+      const hasV2 = allComponents.some(isContainer);
+      if (hasV2) {
+        if (converted || newContainers.length) {
+          delete next.embeds;
+          delete next.content;
+        }
+        next.components = allComponents;
+        flags |= V2;
+      } else if (Array.isArray(next.components)) {
+        next.components = allComponents;
+      }
+    } else {
+      // embeds could not be converted, keep them as normal embeds
+      if (embeds.length) next.embeds = embeds.map((embed) => decorateEmbed(embed, prefs));
+    }
+  } else {
+    if (embeds.length) next.embeds = embeds.map((embed) => decorateEmbed(embed, prefs));
+    if (Array.isArray(next.components)) {
+      const allComponents = [...containers, ...actionRows];
+      next.components = allComponents;
+      if (allComponents.some(isContainer)) flags |= V2;
+    }
   }
+
+  if (privateOn) flags |= MessageFlags.Ephemeral;
+
+  if (flags) next.flags = flags;
+  else if (hadFlags) next.flags = 0;
+  else delete next.flags;
+
   return next;
 }
 
@@ -295,6 +607,8 @@ function installPreferenceHooks(interaction, prefs) {
 module.exports = {
   STYLES,
   DEFAULT_PREFERENCES,
+  CALM_GREEN,
+  CALM_RED,
   ensureTables,
   normalizeHex,
   getPreferences,
@@ -303,6 +617,8 @@ module.exports = {
   hasMediaConsent,
   embedToText,
   decorateEmbed,
+  resolveColor,
+  classifyColor,
   applyPayloadPreferences,
   installPreferenceHooks,
 };

@@ -861,8 +861,9 @@ async function getPremiumSettings(pool, userId) {
     return {
       temperature: prefs.temperature ?? 0.75,
       embedMode: prefs.aiEmbed,
-      embedColor: prefs.embedColor || "7c7ce0",
+      embedColor: prefs.embedColor || null,
       embedStyle: prefs.embedStyle || "default",
+      statusColors: prefs.statusColors !== false,
     };
   } catch { return null; }
 }
@@ -896,13 +897,17 @@ async function sendAiReply(message, text, userId, client) {
   if (premium?.embedMode) {
     try {
       const embed = new EmbedBuilder()
-        .setColor(parseInt(premium.embedColor, 16))
+        .setColor(0x7c7ce0)
         .setAuthor({ name: message.author.username, iconURL: message.author.displayAvatarURL() })
         .setDescription(finalText)
         .setFooter({ text: "Chromed AI · 炫克人工智能" });
       const payload = applyPayloadPreferences(
         { embeds: [embed] },
-        { embedColor: null, embedStyle: premium.embedStyle || "default" }
+        {
+          embedColor: premium.embedColor,
+          embedStyle: premium.embedStyle || "default",
+          statusColors: premium.statusColors !== false,
+        }
       );
       return message.reply({ ...payload, allowedMentions: NO_MENTIONS }).catch(() => {});
     } catch {}

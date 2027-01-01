@@ -17,7 +17,7 @@ const E = {
 const STYLE_LABELS = {
   default: "default (no preferences)",
   cubed: "cubed",
-  circular: "circular",
+  circular: "circular (rounded box)",
   text: "text only",
 };
 
@@ -34,6 +34,7 @@ function prefsEmbed(user, prefs, title, description) {
     .addFields(
       { name: "style", value: styleLabel(prefs.embedStyle), inline: true },
       { name: "embed color", value: prefs.embedColor ? `#${prefs.embedColor}` : "default", inline: true },
+      { name: "yes/no colors", value: prefs.statusColors ? "calm green and red" : "custom color only", inline: true },
       { name: "AI embeds", value: prefs.aiEmbed ? "on" : "off", inline: true },
       { name: "AI temperature", value: `${prefs.temperature}`, inline: true },
       { name: "media consent", value: prefs.mediaConsent ? "allowed" : "not allowed", inline: true },
@@ -64,10 +65,16 @@ module.exports = {
           opt.setName("style").setDescription("reply style").setRequired(true)
             .addChoices(
               { name: "default (no preferences)", value: "default" },
-              { name: "cubed", value: "cubed" },
-              { name: "circular", value: "circular" },
+              { name: "cubed (text frame)", value: "cubed" },
+              { name: "circular (rounded box)", value: "circular" },
               { name: "text (plain text only)", value: "text" }
             )
+        )
+    )
+    .addSubcommand(sub =>
+      sub.setName("yes-no").setDescription("use a calm green for yes replies and a calm red for no replies")
+        .addBooleanOption(opt =>
+          opt.setName("enabled").setDescription("true = calm yes/no colors, false = always use your custom color").setRequired(true)
         )
     )
     .addSubcommand(sub =>
@@ -144,12 +151,24 @@ module.exports = {
       const style = interaction.options.getString("style");
       prefs = await setPreferences(pool, userId, { embedStyle: style });
       const notes = {
-        default: "your replies use normal embeds with no extra style.",
+        default: "your replies use normal embeds and boxes with no extra style.",
         cubed: "your embeds now use a square box frame and a ▣ mark on the title.",
-        circular: "your embeds now use a rounded box frame and a ◉ mark on the title.",
+        circular: "your replies now use rounded boxes with a colored bar, like the example. embeds become rounded boxes with your color on the bar.",
         text: "your command replies are sent as plain text instead of embeds.",
       };
       return replyPrefs(`${E.success} style updated`, notes[style] || "style saved.");
+    }
+
+    if (sub === "yes-no") {
+      const enabled = interaction.options.getBoolean("enabled") === true;
+      prefs = await setPreferences(pool, userId, { statusColors: enabled });
+      const colorNote = prefs.embedColor ? `your custom color **#${prefs.embedColor}**` : "the default color";
+      return replyPrefs(
+        `${E.success} yes/no colors updated`,
+        enabled
+          ? "yes replies now use a calm green and no replies use a calm red, like the rounded box example."
+          : `calm yes/no colors are off. ${colorNote} now shows on every reply, including yes and no replies.`
+      );
     }
 
     if (sub === "media-consent") {

@@ -57,7 +57,10 @@ Set `NODE_ENV=production` or an HTTPS `DASHBOARD_BASE_URL` so session cookies us
 - `/embed v2 code:<lines>` sends a Components V2 message with `color`, `title`, `text`, `field`, `section` (thumbnail or link button), `separator`, `gallery`, and `button` lines. Run it with no code to see the template. Other `/embed` subcommands also send Components V2 containers.
 
 ### Preferences, snipe browsing, toggles, and saved bot profile
-- `/preference` sets your embed color, embed style (`default`, `cubed`, `circular`, `text`), AI embed replies, AI temperature, private slash replies, and media consent. Preferences apply to every slash and prefix command reply. `/preference reset` clears them.
+- `/preference` sets your embed color, embed style (`default`, `cubed`, `circular`, `text`), calm yes/no colors, AI embed replies, AI temperature, private slash replies, and media consent. Preferences apply to every slash and prefix command reply. `/preference reset` clears them.
+- `circular` turns replies into rounded Components V2 boxes with a colored bar (like Discord's rounded embed style). Embeds and plain replies get the bar in your embed color. `cubed` keeps the text frame style and `text` sends plain text only.
+- `/preference yes-no enabled:true|false` controls the calm green yes color and calm red no color used on success and error replies. It is on by default. When it is off, your custom embed color always shows instead.
+- `/namestyle` opens one simple menu with dropdowns for font, effect, and colors (plus a reset button) and applies each pick right away.
 - Media consent is off by default. `/quote` blocks using another user's name or avatar until that user runs `/preference media-consent allowed:true`.
 - `/snipe deleted|edited|reaction` opens a browser with buttons to step through the last 500 messages per channel. `/snipe clear` (Manage Messages) wipes the channel history.
 - `/toggle command|plugin|list|reset` (Manage Server) turns single commands or whole plugins off or on for a server. Disabled commands are blocked in slash and prefix use and hidden from `/help`.
