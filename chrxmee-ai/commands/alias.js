@@ -25,14 +25,40 @@ async function getPrefix(pool, guildId) {
   }
 }
 
-function cleanCommandName(raw) {
-  return String(raw || "").trim().toLowerCase().replace(/^[!/.,;:]+/, "").replace(/^\//, "").slice(0, 60);
+function lookupCommand(client, name) {
+  const key = String(name || "").toLowerCase();
+  const map = client?.commands || client?.prefixCommands;
+  return map?.get?.(key) || null;
+}
+
+// every runnable name: top-level commands, subcommands and group subcommands
+function commandPaths(client) {
+  const names = new Set();
+  const list = client?.commands ? [...client.commands.values()] : [];
+  for (const command of list) {
+    const name = String(command?.data?.name || "").toLowerCase();
+    if (!name) continue;
+    names.add(name);
+    let meta;
+    try { meta = command.data.toJSON(); } catch { meta = null; }
+    for (const opt of meta?.options || []) {
+      if (opt.type === 1) {
+        names.add(`${name} ${opt.name}`);
+      } else if (opt.type === 2) {
+        for (const sb of opt.options || []) {
+          if (sb.type === 1) names.add(`${name} ${opt.name} ${sb.name}`);
+        }
+      }
+    }
+  }
+  for (const name of BUILTIN_NAMES) names.add(name);
+  return [...names].sort();
 }
 
 module.exports = {
   data: new SlashCommandBuilder()
     .setName("alias")
-    .setDescription("make short prefix aliases for commands")
+    .setDescription("make short prefix aliases for commands, subcommands and multi-word names")
     .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
     .setDMPermission(false)
     .addSubcommand((sub) =>
@@ -40,10 +66,18 @@ module.exports = {
         .setName("add")
         .setDescription("make a short name run another command")
         .addStringOption((o) =>
-          o.setName("command").setDescription("command to alias (e.g. ask)").setRequired(true).setAutocomplete(true)
+          o
+            .setName("command")
+            .setDescription("command or subcommand to alias (e.g. snipe clear)")
+            .setRequired(true)
+            .setAutocomplete(true)
         )
         .addStringOption((o) =>
-          o.setName("alias").setDescription("new short name (e.g. a)").setRequired(true).setMaxLength(32)
+          o
+            .setName("alias")
+            .setDescription("new short name, spaces allowed (e.g. cs)")
+            .setRequired(true)
+            .setMaxLength(aliases.MAX_ALIAS_LENGTH)
         )
     )
     .addSubcommand((sub) =>
@@ -59,7 +93,11 @@ module.exports = {
         .setName("list")
         .setDescription("show the aliases in this server")
         .addStringOption((o) =>
-          o.setName("command").setDescription("only show aliases for this command").setRequired(false).setAutocomplete(true)
+          o
+            .setName("command")
+            .setDescription("only show aliases for this command")
+            .setRequired(false)
+            .setAutocomplete(true)
         )
     ),
 
@@ -68,20 +106,16 @@ module.exports = {
       const focused = interaction.options.getFocused(true);
       const query = String(focused.value || "").toLowerCase();
       if (focused.name === "command") {
-        const names = new Set();
-        for (const name of client.commands.keys()) names.add(String(name).toLowerCase());
-        for (const name of BUILTIN_NAMES) names.add(name);
-        const list = [...names]
-          .filter((n) => n.startsWith(query) || n.includes(query))
-          .sort()
+        const list = commandPaths(client)
+          .filter((n) => !query || n.startsWith(query) || n.includes(query))
           .slice(0, 25)
-          .map((n) => ({ name: n, value: n }));
+          .map((n) => ({ name: n.slice(0, 100), value: n }));
         return interaction.respond(list);
       }
       if (focused.name === "alias") {
         const rows = await aliases.listAliases(client.pool, interaction.guildId);
         const list = rows
-          .filter((r) => r.alias.startsWith(query) || r.alias.includes(query) || r.command_name.includes(query))
+          .filter((r) => !query || r.alias.includes(query) || r.command_name.includes(query))
           .slice(0, 25)
           .map((r) => ({ name: `${r.alias} → ${r.command_name}`.slice(0, 100), value: r.alias }));
         return interaction.respond(list);
@@ -99,14 +133,17 @@ module.exports = {
     try { await interaction.deferReply({ flags: 64 }); }
     catch { try { await interaction.deferReply(); } catch {} }
 
-    const send = async (description, color = COLOR, title = null) => {
-      const embed = new EmbedBuilder().setColor(color).setDescription(description);
-      if (title) embed.setTitle(title);
+    const send = async (title, description, color = COLOR) => {
+      const embed = new EmbedBuilder()
+        .setColor(color)
+        .setTitle(title)
+        .setDescription(description)
+        .setFooter({ text: "/alias · hides nothing, just makes commands shorter" });
       return interaction.editReply({ embeds: [embed] })
         .catch(() => interaction.followUp({ embeds: [embed], ephemeral: true }).catch(() => {}));
     };
 
-    const fail = (msg) => send(`${E.error} ${msg}`, ERR);
+    const fail = (msg) => send(`${E.error} alias failed`, msg, ERR);
 
     if (!guild) return fail("this command only works in servers.");
 
@@ -122,25 +159,32 @@ module.exports = {
       const prefix = await getPrefix(pool, guild.id);
 
       if (sub === "add") {
-        const cmdName = cleanCommandName(interaction.options.getString("command"));
+        const cmdInput = aliases.normalizeTarget(interaction.options.getString("command"));
         const alias = aliases.normalizeAlias(interaction.options.getString("alias"));
 
         if (!aliases.isValidAlias(alias)) {
-          return fail("alias must be 1–32 characters. use letters, numbers, `-` or `_`.");
+          return fail("alias must be 1–40 characters. use letters, numbers, spaces, `-` or `_`, with no double spaces.");
         }
 
-        const commandExists = client.commands.has(cmdName) || BUILTIN_NAMES.includes(cmdName);
-        if (!commandExists) {
-          return fail(`unknown command \`${cmdName || "?"}\`. pick a real command like \`ask\`.`);
+        let target = null;
+        if (BUILTIN_NAMES.includes(cmdInput)) {
+          target = { commandName: cmdInput, group: null, sub: null, chain: cmdInput };
+        } else {
+          target = aliases.parseAliasTarget(cmdInput, (name) => lookupCommand(client, name));
         }
-        if (client.commands.has(alias) || BUILTIN_NAMES.includes(alias) || RESERVED_ALIASES.includes(alias)) {
-          return fail(`\`${alias}\` is already a command name. pick another alias.`);
+        if (!target) {
+          return fail(`unknown command or subcommand \`${cmdInput || "?"}\`. pick a real one like \`snipe clear\` or \`ai ask\`.`);
+        }
+
+        const firstWord = alias.split(" ")[0];
+        if (lookupCommand(client, firstWord) || BUILTIN_NAMES.includes(firstWord) || RESERVED_ALIASES.includes(firstWord)) {
+          return fail(`\`${alias}\` starts with a real command name. real commands always win, so pick another alias.`);
         }
 
         const existing = await aliases.getAliasRow(pool, guild.id, alias);
         if (existing) {
-          if (existing.command_name === cmdName) {
-            return fail(`alias \`${prefix}${alias}\` already points to \`${cmdName}\`.`);
+          if (existing.command_name === target.chain) {
+            return fail(`alias \`${prefix}${alias}\` already points to \`${target.chain}\`.`);
           }
           return fail(`alias \`${prefix}${alias}\` already points to \`${existing.command_name}\`. remove it first with \`/alias remove\`.`);
         }
@@ -150,9 +194,12 @@ module.exports = {
           return fail(`this server already has ${MAX_ALIASES} aliases. remove one first.`);
         }
 
-        await aliases.setAlias(pool, guild.id, alias, cmdName, interaction.user.id);
+        await aliases.setAlias(pool, guild.id, alias, target.chain, interaction.user.id);
         return send(
-          `${E.success} alias added: \`${prefix}${alias}\` → \`${cmdName}\`\nexample: \`${prefix}${alias} hello!\` runs the same as \`${prefix}${cmdName} hello!\``,
+          `${E.success} alias saved`,
+          `> \`${prefix}${alias}\` → \`${target.chain}\`\n` +
+            `-# \`${prefix}${alias}\` runs \`${prefix}${target.chain}\`. add text after it and it goes to the command.\n` +
+            `-# tip: use quotes for a multi-word alias, like \`${prefix}alias add snipe clear "clear all"\`.`,
           OK
         );
       }
@@ -162,21 +209,35 @@ module.exports = {
         if (!aliases.isValidAlias(alias)) return fail("that is not a valid alias.");
         const removed = await aliases.removeAlias(pool, guild.id, alias);
         if (!removed) return fail(`no alias \`${prefix}${alias}\` in this server.`);
-        return send(`${E.success} removed alias \`${prefix}${removed.alias}\` (was \`${removed.command_name}\`).`, OK);
+        return send(
+          `${E.success} alias removed`,
+          `> \`${prefix}${removed.alias}\` is gone. it used to run \`${removed.command_name}\`.`,
+          OK
+        );
       }
 
       if (sub === "list") {
         const filter = interaction.options.getString("command");
-        const cleanFilter = filter ? cleanCommandName(filter) : null;
-        const rows = await aliases.listAliases(pool, guild.id, cleanFilter);
-        if (!rows.length) {
+        const cleanFilter = filter ? aliases.normalizeTarget(filter) : null;
+        const rows = await aliases.listAliases(pool, guild.id);
+        const filtered = cleanFilter
+          ? rows.filter((r) => r.command_name === cleanFilter || r.command_name.startsWith(`${cleanFilter} `))
+          : rows;
+        if (!filtered.length) {
           return send(
-            `${E.settings} no aliases yet.${cleanFilter ? ` add one for \`${cleanFilter}\` with \`/alias add\`.` : " add one with `/alias add command:ask alias:a`."}`
+            `${E.settings} aliases`,
+            cleanFilter
+              ? `no aliases for \`${cleanFilter}\` yet. add one with \`/alias add\`.`
+              : `no aliases yet. add one with \`/alias add command:snipe clear alias:cs\`.`
           );
         }
-        const lines = rows.slice(0, 50).map((r) => `\`${prefix}${r.alias}\` → \`${r.command_name}\``);
-        const desc = `${E.rename} prefix aliases\n${lines.join("\n")}${rows.length > 50 ? `\n…and ${rows.length - 50} more` : ""}`;
-        return send(desc.slice(0, 4000), COLOR);
+        const lines = filtered.slice(0, 50).map((r) => `> \`${prefix}${r.alias}\` → \`${r.command_name}\``);
+        const desc = `${lines.join("\n")}${filtered.length > 50 ? `\n-# …and ${filtered.length - 50} more` : ""}`;
+        return send(
+          `${E.rename} aliases${cleanFilter ? ` for ${cleanFilter}` : ""}`,
+          desc.slice(0, 4000),
+          COLOR
+        );
       }
 
       return fail("unknown subcommand.");

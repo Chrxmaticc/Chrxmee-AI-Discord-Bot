@@ -27,6 +27,7 @@ module.exports = {
         channelId: message.channelId,
         channelName: message.channel?.name || null,
         guildId: message.guildId,
+        messageId: message.id || null,
         createdTimestamp: message.createdTimestamp || null,
         timestamp: Date.now(),
         attachments,

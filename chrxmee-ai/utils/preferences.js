@@ -40,9 +40,25 @@ const DEFAULT_PREFERENCES = Object.freeze({
   privateReplies: false,
 });
 
-const FRAMES = {
-  cubed: { tl: "┌", tr: "┐", bl: "└", br: "┘", mark: "▣" },
-};
+// cubed style: a 3D cube made from block characters. The top and bottom
+// faces are fixed width, and every content line gets a left wall.
+const CUBE_WIDTH = 24;
+const CUBE_MARK = "▣";
+const CUBE_WALL = "▐ ";
+const CUBE_TOP = `${"▄".repeat(CUBE_WIDTH + 1)}\n▛${"▀".repeat(CUBE_WIDTH)}▜`;
+const CUBE_BOTTOM = `▙${"▄".repeat(CUBE_WIDTH)}▟\n${"▀".repeat(CUBE_WIDTH)}▘`;
+
+function prefixCubeLines(text) {
+  return String(text ?? "")
+    .split("\n")
+    .map((line) => (line.length ? `${CUBE_WALL}${line}` : "▐"))
+    .join("\n");
+}
+
+function isCubeContainer(json) {
+  const first = json?.components?.[0];
+  return Boolean(first && first.type === 10 && first.content === CUBE_TOP);
+}
 
 async function ensureTables(pool) {
   if (!pool || ensured.has(pool)) return;
@@ -254,18 +270,16 @@ function decorateEmbed(embed, prefs) {
 
   const style = prefs.embedStyle;
   if (style === "cubed") {
-    const frame = FRAMES.cubed;
     if (data.title) {
       const cleanTitle = String(data.title).replace(/^[▣◉]\s*/, "");
-      next.setTitle(`${frame.mark} ${cleanTitle}`.slice(0, 256));
+      next.setTitle(`${CUBE_MARK} ${cleanTitle}`.slice(0, 256));
     }
-    if (data.description) {
-      const text = String(data.description);
-      const alreadyFramed = /^[┌╭]─{18}[┐╮]\n/.test(text);
-      if (text.length <= 4040 && !alreadyFramed) {
-        const top = `${frame.tl}${"─".repeat(18)}${frame.tr}`;
-        const bottom = `${frame.bl}${"─".repeat(18)}${frame.br}`;
-        next.setDescription(`${top}\n${text}\n${bottom}`);
+    if (data.description && !String(data.description).startsWith("▄▄▄")) {
+      const framed = `${CUBE_TOP}\n${prefixCubeLines(data.description)}\n${CUBE_BOTTOM}`;
+      if (framed.length <= 4096) {
+        next.setDescription(framed);
+      } else {
+        next.setDescription(`${CUBE_TOP}\n${prefixCubeLines(String(data.description).slice(0, 3800))}\n${CUBE_BOTTOM}`);
       }
     }
   }
@@ -297,6 +311,51 @@ function recolorContainer(component, prefs) {
     return new ContainerBuilder({ ...json, accent_color: color });
   } catch {
     return component;
+  }
+}
+
+function cubeifyChild(child) {
+  if (!child || typeof child !== "object") return child;
+  if (child.type === 10 && typeof child.content === "string") {
+    const next = prefixCubeLines(child.content);
+    return { ...child, content: next.length <= 4000 ? next : child.content };
+  }
+  if (child.type === 9 && Array.isArray(child.components)) {
+    return {
+      ...child,
+      components: child.components.map((c) => (c && c.type === 10 ? cubeifyChild(c) : c)),
+    };
+  }
+  return child;
+}
+
+// turns an existing components-v2 container into a cube: cube caps at the top
+// and bottom, and a wall on the left of every text line.
+function cubeifyContainer(component, prefs) {
+  const json = toJSONSafe(component);
+  if (!json || json.type !== 17) return component;
+  const color = resolveColor(json.accent_color, prefs);
+  if (isCubeContainer(json)) {
+    if (color === null || color === json.accent_color) return component;
+    try {
+      return new ContainerBuilder({ ...json, accent_color: color });
+    } catch {
+      return component;
+    }
+  }
+  try {
+    const children = Array.isArray(json.components) ? json.components : [];
+    if (children.length > 36) return recolorContainer(component, prefs);
+    const capped = [
+      new TextDisplayBuilder().setContent(CUBE_TOP).toJSON(),
+      ...children.map(cubeifyChild),
+      new TextDisplayBuilder().setContent(CUBE_BOTTOM).toJSON(),
+    ];
+    const nextJson = { ...json, components: capped };
+    if (color !== null) nextJson.accent_color = color;
+    return new ContainerBuilder(nextJson);
+  } catch {
+    return recolorContainer(component, prefs);
   }
 }
 
@@ -374,8 +433,10 @@ function addTextDisplay(container, text) {
   }
 }
 
-// turns one embed into a rounded container with an accent color bar
-function buildContainerFromEmbed(embed, prefs, leadingText) {
+// turns one embed into a rounded container with an accent color bar.
+// with the cube flag, the content also gets the 3D cube frame.
+function buildContainerFromEmbed(embed, prefs, leadingText, options = {}) {
+  const cube = Boolean(options.cube);
   const data = toEmbedData(embed);
   if (!data) return null;
   const container = new ContainerBuilder();
@@ -388,7 +449,9 @@ function buildContainerFromEmbed(embed, prefs, leadingText) {
   if (leadingText) blocks.push(String(leadingText));
   if (data.author?.name) blocks.push(`-# ${data.author.name}`);
   if (data.title) {
-    blocks.push(`## ${data.title}${data.url ? `\n-# ${data.url}` : ""}`);
+    const cleanTitle = String(data.title).replace(/^[▣◉]\s*/, "");
+    const title = cube ? `${CUBE_MARK} ${cleanTitle}` : cleanTitle;
+    blocks.push(`## ${title}${data.url ? `\n-# ${data.url}` : ""}`);
   } else if (data.url) {
     blocks.push(`-# ${data.url}`);
   }
@@ -403,19 +466,27 @@ function buildContainerFromEmbed(embed, prefs, leadingText) {
   }
 
   const chunks = packBlocks(blocks);
+  const bodyChunks = cube ? chunks.map((chunk) => prefixCubeLines(chunk)) : chunks;
+  if (cube) {
+    try { container.addTextDisplayComponents(new TextDisplayBuilder().setContent(CUBE_TOP)); } catch {}
+  }
+  if (!bodyChunks.length) {
+    addTextDisplay(container, cube ? prefixCubeLines("\u200b") : "\u200b");
+  }
+
   const thumbUrl = data.thumbnail?.url;
   let start = 0;
-  if (isMediaUrl(thumbUrl) && chunks.length) {
+  if (isMediaUrl(thumbUrl) && bodyChunks.length && bodyChunks[0].length <= 4000) {
     try {
       container.addSectionComponents(
         new SectionBuilder()
-          .addTextDisplayComponents(new TextDisplayBuilder().setContent(chunks[0]))
+          .addTextDisplayComponents(new TextDisplayBuilder().setContent(bodyChunks[0]))
           .setThumbnailAccessory(new ThumbnailBuilder().setURL(thumbUrl))
       );
       start = 1;
     } catch { start = 0; }
   }
-  for (let i = start; i < chunks.length; i++) addTextDisplay(container, chunks[i]);
+  for (let i = start; i < bodyChunks.length; i++) addTextDisplay(container, bodyChunks[i]);
 
   const imageUrl = data.image?.url;
   if (isMediaUrl(imageUrl)) {
@@ -426,19 +497,30 @@ function buildContainerFromEmbed(embed, prefs, leadingText) {
     } catch {}
   }
 
+  if (cube) {
+    try { container.addTextDisplayComponents(new TextDisplayBuilder().setContent(CUBE_BOTTOM)); } catch {}
+  }
+
   if (!(container.toJSON().components || []).length) {
     addTextDisplay(container, "\u200b");
   }
   return container;
 }
 
-function buildTextContainer(content, prefs) {
+function buildTextContainer(content, prefs, options = {}) {
+  const cube = Boolean(options.cube);
   const container = new ContainerBuilder();
   const color = resolveColor(0x5b7fd4, prefs);
   if (color !== null) {
     try { container.setAccentColor(color); } catch {}
   }
-  addTextDisplay(container, content);
+  if (cube) {
+    try { container.addTextDisplayComponents(new TextDisplayBuilder().setContent(CUBE_TOP)); } catch {}
+    addTextDisplay(container, prefixCubeLines(String(content || "\u200b")));
+    try { container.addTextDisplayComponents(new TextDisplayBuilder().setContent(CUBE_BOTTOM)); } catch {}
+  } else {
+    addTextDisplay(container, content);
+  }
   if (!(container.toJSON().components || []).length) addTextDisplay(container, "\u200b");
   return container;
 }
@@ -476,6 +558,8 @@ function applyPayloadPreferences(payload, prefs, options = {}) {
         if (style === "text") {
           extracted.push(...textFromNode(json).filter(Boolean));
           actionRows.push(...actionRowsFromContainer(json));
+        } else if (style === "cubed") {
+          containers.push(cubeifyContainer(comp, prefs));
         } else {
           containers.push(recolorContainer(comp, prefs));
         }
@@ -506,12 +590,13 @@ function applyPayloadPreferences(payload, prefs, options = {}) {
     flags &= ~V2;
     if (actionRows.length) next.components = actionRows;
     else if (Array.isArray(next.components)) delete next.components;
-  } else if (style === "circular" && !isPoll) {
+  } else if ((style === "circular" || style === "cubed") && !isPoll) {
+    const cube = style === "cubed";
     const newContainers = [];
     let converted = false;
     if (embeds.length) {
       embeds.forEach((embed, index) => {
-        const made = buildContainerFromEmbed(embed, prefs, index === 0 ? content : "");
+        const made = buildContainerFromEmbed(embed, prefs, index === 0 ? content : "", { cube });
         if (made) {
           newContainers.push(made);
           converted = true;
@@ -521,7 +606,7 @@ function applyPayloadPreferences(payload, prefs, options = {}) {
 
     if (!embeds.length || converted) {
       if (!converted && content) {
-        newContainers.push(buildTextContainer(content, prefs));
+        newContainers.push(buildTextContainer(content, prefs, { cube }));
       }
       const allComponents = [...newContainers, ...containers, ...actionRows];
       const hasV2 = allComponents.some(isContainer);

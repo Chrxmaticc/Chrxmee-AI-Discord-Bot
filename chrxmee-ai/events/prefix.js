@@ -1,7 +1,7 @@
 const fs = require("fs");
 const path = require("path");
 const { BUILTIN_NAMES, runPrefixCommand } = require("../utils/prefixCommand");
-const { getAlias, ensureTables: ensureAliasTables } = require("../utils/aliases");
+const aliases = require("../utils/aliases");
 
 const E = {
   success: "<:Verified_Icon:1527194184841167010>",
@@ -193,6 +193,8 @@ module.exports = {
     let builtinName = BUILTIN_NAMES.includes(typedName) ? typedName : null;
     let forcedGroup = null;
     let forcedSub = null;
+    let displayName = typedName;
+    let parseText = restText;
 
     if (!builtinName) {
       command = prefixCommands.get(typedName) || null;
@@ -204,22 +206,38 @@ module.exports = {
         }
       }
       if (!command && guildId) {
-        let target = null;
+        let rows = [];
         try {
-          await ensureAliasTables(pool);
-          target = await getAlias(pool, guildId, typedName);
+          await aliases.ensureTables(pool);
+          rows = await aliases.listAliases(pool, guildId);
         } catch (err) {
           console.error("alias lookup failed:", err.message);
         }
-        if (target) {
-          const cleanTarget = String(target).toLowerCase();
-          if (BUILTIN_NAMES.includes(cleanTarget)) {
-            builtinName = cleanTarget;
+        const rawLower = raw.toLowerCase();
+        let match = null;
+        for (const row of rows) {
+          const name = aliases.normalizeAlias(row.alias);
+          if (!name) continue;
+          if (rawLower === name || rawLower.startsWith(`${name} `)) {
+            if (!match || name.length > match.name.length) match = { name, row };
+          }
+        }
+        if (match) {
+          const targetText = aliases.normalizeTarget(match.row.command_name);
+          const remainder = raw.slice(match.name.length).trim();
+          if (BUILTIN_NAMES.includes(targetText)) {
+            builtinName = targetText;
           } else {
-            const aliased = prefixCommands.get(cleanTarget) || null;
-            if (aliased) {
-              command = aliased;
-              commandName = aliased.data.name.toLowerCase();
+            const lookup = (name) => prefixCommands.get(name) || null;
+            const targetCommand = lookup(targetText.split(" ")[0]);
+            const parsedTarget = targetCommand ? aliases.parseAliasTarget(targetText, lookup) : null;
+            if (targetCommand && parsedTarget) {
+              command = targetCommand;
+              commandName = targetCommand.data.name.toLowerCase();
+              forcedGroup = parsedTarget.group || null;
+              forcedSub = parsedTarget.sub || null;
+              displayName = match.name;
+              parseText = remainder;
             }
           }
         }
@@ -290,8 +308,8 @@ module.exports = {
         client,
         message,
         command,
-        displayName: typedName,
-        parseText: restText,
+        displayName,
+        parseText,
         forcedGroup,
         forcedSub,
         prefix,

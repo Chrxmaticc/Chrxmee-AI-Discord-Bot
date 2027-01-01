@@ -366,8 +366,8 @@ module.exports = {
           const value = sort === "vc"
             ? (Number(r.vc_seconds) / 3600).toFixed(1) + "h"
             : formatNum(r.messages_sent);
-          const medal = i === 0 ? "🥇" : i === 1 ? "🥈" : i === 2 ? "🥉" : `**${i + 1}.**`;
-          return `${medal} ${name} — **${value}** ${label}`;
+          const rank = i === 0 ? E.trophy : `**#${i + 1}**`;
+          return `${rank} ${name} — **${value}** ${label}`;
         }));
 
         const embed = new EmbedBuilder()

@@ -16,7 +16,7 @@ const E = {
 
 const STYLE_LABELS = {
   default: "default (no preferences)",
-  cubed: "cubed",
+  cubed: "cubed (3D cube frame)",
   circular: "circular (rounded box)",
   text: "text only",
 };
@@ -65,7 +65,7 @@ module.exports = {
           opt.setName("style").setDescription("reply style").setRequired(true)
             .addChoices(
               { name: "default (no preferences)", value: "default" },
-              { name: "cubed (text frame)", value: "cubed" },
+              { name: "cubed (3D cube frame)", value: "cubed" },
               { name: "circular (rounded box)", value: "circular" },
               { name: "text (plain text only)", value: "text" }
             )
@@ -152,7 +152,7 @@ module.exports = {
       prefs = await setPreferences(pool, userId, { embedStyle: style });
       const notes = {
         default: "your replies use normal embeds and boxes with no extra style.",
-        cubed: "your embeds now use a square box frame and a ▣ mark on the title.",
+        cubed: "your replies now use a 3D cube frame with block edges and a ▣ mark on the title, in your color.",
         circular: "your replies now use rounded boxes with a colored bar, like the example. embeds become rounded boxes with your color on the bar.",
         text: "your command replies are sent as plain text instead of embeds.",
       };

@@ -445,17 +445,24 @@ async function parseCommandArgs({ command, parseText, forcedGroup, forcedSub, me
     const grp = top.find((o) => o.type === OPTION_TYPE.SUB_COMMAND_GROUP && o.name === String(forcedGroup).toLowerCase());
     if (!grp) return { error: `${E.error} unknown command group.` };
     group = grp.name;
-    const [w, rest] = shiftWord(text);
-    const sb = (grp.options || []).find((o) => o.type === OPTION_TYPE.SUB_COMMAND && o.name === String(w || "").toLowerCase());
-    if (!sb) {
-      const names = (grp.options || []).filter((o) => o.type === OPTION_TYPE.SUB_COMMAND).map((o) => o.name);
-      return {
-        error: `${E.error} ${w ? `unknown subcommand \`${w}\`.` : "pick a subcommand."}\nusage: \`${prefix}${displayName} ${group} <${names.slice(0, 8).join("|")}${names.length > 8 ? "|..." : ""}>\``,
-      };
+    if (forcedSub) {
+      const sb = (grp.options || []).find((o) => o.type === OPTION_TYPE.SUB_COMMAND && o.name === String(forcedSub).toLowerCase());
+      if (!sb) return { error: `${E.error} unknown subcommand \`${forcedSub}\`.` };
+      sub = sb.name;
+      optionDefs = sb.options || [];
+    } else {
+      const [w, rest] = shiftWord(text);
+      const sb = (grp.options || []).find((o) => o.type === OPTION_TYPE.SUB_COMMAND && o.name === String(w || "").toLowerCase());
+      if (!sb) {
+        const names = (grp.options || []).filter((o) => o.type === OPTION_TYPE.SUB_COMMAND).map((o) => o.name);
+        return {
+          error: `${E.error} ${w ? `unknown subcommand \`${w}\`.` : "pick a subcommand."}\nusage: \`${prefix}${displayName} ${group} <${names.slice(0, 8).join("|")}${names.length > 8 ? "|..." : ""}>\``,
+        };
+      }
+      sub = sb.name;
+      optionDefs = sb.options || [];
+      text = rest;
     }
-    sub = sb.name;
-    optionDefs = sb.options || [];
-    text = rest;
   } else if (forcedSub) {
     const sb = top.find((o) => o.type === OPTION_TYPE.SUB_COMMAND && o.name === String(forcedSub).toLowerCase());
     if (!sb) return { error: `${E.error} unknown subcommand \`${forcedSub}\`.` };
@@ -504,6 +511,17 @@ async function parseCommandArgs({ command, parseText, forcedGroup, forcedSub, me
     }
   } else {
     optionDefs = top;
+  }
+
+  // `!alias add snipe clear cs` means target `snipe clear`, alias `cs`.
+  // Use quotes for a multi-word alias: `!alias add snipe clear "clear all"`.
+  if (command?.data?.name === "alias" && sub === "add" && text && !/\b(command|alias)\s*[:=]/i.test(text)) {
+    const tokens = tokenize(text);
+    if (tokens.length >= 2) {
+      const aliasRaw = tokens[tokens.length - 1];
+      const targetRaw = tokens.slice(0, -1).join(" ");
+      text = `command: ${targetRaw} alias: ${aliasRaw}`;
+    }
   }
 
   const parsed = await parseOptions(text, optionDefs, message);

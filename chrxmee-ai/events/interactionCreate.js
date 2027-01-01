@@ -252,16 +252,7 @@ module.exports = {
       }
 
       try {
-        if (action === "explain_yes") {
-          await interaction.update({ content: "re-explaining in a different way...", components: [] });
-          const command = client.commands.get("ask");
-          if (command) {
-            interaction.options = {
-              getString: (name) => name === "question" ? `explain ${prompt} in a different way` : null
-            };
-            await command.execute(interaction, client);
-          }
-        } else if (action === "explain_no") {
+        if (action === "explain_no") {
           await interaction.update({ content: "okay, i won't explain it.", components: [] });
         }
       } catch (err) {

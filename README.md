@@ -22,7 +22,7 @@ Preferred communication style: Simple, everyday language.
 ### AI Integration
 - **Groq API** is the backend for all AI functionality
 - AI capability:
-  - Text chat completions (`/ask` command) using the `llama-3.3-70b-versatile` model
+  - Text chat completions (`/ai ask` command) using the `llama-3.3-70b-versatile` model
 - API calls use native `fetch` with Bearer token authentication
 
 ### Configuration
@@ -52,13 +52,13 @@ Set `NODE_ENV=production` or an HTTPS `DASHBOARD_BASE_URL` so session cookies us
 
 ### Prefix commands, aliases, reports, and Components V2
 - Every slash command also works from chat with the server prefix (default `!`; change it with `/prefix set`). Subcommands, groups, and options work by position or by name (`!embed quick title: hello desc: world`); missing or invalid options reply with usage.
-- `/alias add command:ask alias:a` makes `!a hello!` run the same as `!ask hello!`. `/alias remove` and `/alias list` manage aliases. Aliases are per server and need Manage Server.
+- `/alias add command:snipe clear alias:cs` makes `!cs` run `!snipe clear`. From chat the same command is `!alias add snipe clear cs` (target first, alias last). Alias names and targets can have spaces; use quotes for a multi-word alias, like `!alias add snipe clear "clear all"`. `/alias remove` and `/alias list` manage aliases. Aliases are per server and need Manage Server.
 - `/report reason:... [user] [type] [message]` sends a report to the channel set with `/reports channel #channel`. `/reports ping type:user role:@Staff` sets the ping role for a report type; `/reports type-add`, `type-remove`, `types`, `toggle`, `tickets enabled:true category_id:...`, and `settings` manage the rest. When report tickets are on and tickets are set up, the reporter and staff can press "open a ticket" on the report.
 - `/embed v2 code:<lines>` sends a Components V2 message with `color`, `title`, `text`, `field`, `section` (thumbnail or link button), `separator`, `gallery`, and `button` lines. Run it with no code to see the template. Other `/embed` subcommands also send Components V2 containers.
 
 ### Preferences, snipe browsing, toggles, and saved bot profile
 - `/preference` sets your embed color, embed style (`default`, `cubed`, `circular`, `text`), calm yes/no colors, AI embed replies, AI temperature, private slash replies, and media consent. Preferences apply to every slash and prefix command reply. `/preference reset` clears them.
-- `circular` turns replies into rounded Components V2 boxes with a colored bar (like Discord's rounded embed style). Embeds and plain replies get the bar in your embed color. `cubed` keeps the text frame style and `text` sends plain text only.
+- `circular` turns replies into rounded Components V2 boxes with a colored bar (like Discord's rounded embed style). Embeds and plain replies get the bar in your embed color. `cubed` turns replies into a 3D cube frame made of block edges with a `▣` title mark, also in your color. `text` sends plain text only. The old `/ask` command is removed; use `/ai ask`.
 - `/preference yes-no enabled:true|false` controls the calm green yes color and calm red no color used on success and error replies. It is on by default. When it is off, your custom embed color always shows instead.
 - `/namestyle` opens one simple menu with dropdowns for font, effect, and colors (plus a reset button) and applies each pick right away.
 - Media consent is off by default. `/quote` blocks using another user's name or avatar until that user runs `/preference media-consent allowed:true`.

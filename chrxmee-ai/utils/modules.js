@@ -8,7 +8,7 @@ const MODULES = {
     emoji: "<:Chrxmaticc_AI:1480094799292928132>",
     color: 0x9146ff,
     commands: [
-      "agent", "ai", "ask", "chat", "image", "imagine", "mode", "model",
+      "agent", "ai", "chat", "image", "imagine", "mode", "model",
       "summarize", "debate", "quote", "code-generate", "caveman", "memory",
       "persona", "settings",
     ],

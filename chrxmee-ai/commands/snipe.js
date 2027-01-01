@@ -10,7 +10,14 @@ const E = {
 
 const BASE_COLOR = 0x7c7ce0;
 const ERROR_COLOR = 0xff3b3b;
+const OK_COLOR = 0x57f287;
 const MAX_SNIPES = 500;
+
+function jumpLink(item) {
+  if (!item?.messageId || !item.channelId) return null;
+  const guildPart = item.guildId || "@me";
+  return `https://discord.com/channels/${guildPart}/${item.channelId}/${item.messageId}`;
+}
 
 function codeBlock(text, limit = 3800) {
   const raw = String(text ?? "");
@@ -67,6 +74,8 @@ function buildEmbed(kind, list, index) {
     if (item.channelId) fields.push({ name: "channel", value: `<#${item.channelId}>`, inline: true });
     fields.push({ name: "deleted", value: `<t:${Math.floor(item.timestamp / 1000)}:R>`, inline: true });
     if (item.createdTimestamp) fields.push({ name: "sent", value: `<t:${Math.floor(item.createdTimestamp / 1000)}:R>`, inline: true });
+    const link = jumpLink(item);
+    if (link) fields.push({ name: "message", value: `[jump to message](${link})`, inline: true });
 
     if (item.attachments?.length) {
       const lines = item.attachments.slice(0, 10).map(att =>
@@ -96,6 +105,8 @@ function buildEmbed(kind, list, index) {
     if (item.authorId) fields.push({ name: "author", value: `<@${item.authorId}>`, inline: true });
     if (item.channelId) fields.push({ name: "channel", value: `<#${item.channelId}>`, inline: true });
     fields.push({ name: "edited", value: `<t:${Math.floor(item.timestamp / 1000)}:R>`, inline: true });
+    const link = jumpLink(item);
+    if (link) fields.push({ name: "message", value: `[jump to message](${link})`, inline: true });
     embed.addFields(fields);
   } else {
     embed
@@ -219,14 +230,28 @@ module.exports = {
       if (!client.snipes) client.snipes = new Map();
       if (!client.editSnipes) client.editSnipes = new Map();
       if (!client.reactionSnipes) client.reactionSnipes = new Map();
-      const cleared = [];
-      if (type === "all" || type === "deleted") { client.snipes.delete(channelId); cleared.push("deleted messages"); }
-      if (type === "all" || type === "edited") { client.editSnipes.delete(channelId); cleared.push("edited messages"); }
-      if (type === "all" || type === "reaction" || type === "reactions") { client.reactionSnipes.delete(channelId); cleared.push("removed reactions"); }
+      const counts = { deleted: 0, edited: 0, reactions: 0 };
+      const lines = [];
+      if (type === "all" || type === "deleted") {
+        counts.deleted = (client.snipes.get(channelId) || []).length;
+        client.snipes.delete(channelId);
+        lines.push(`**${counts.deleted}** deleted messages`);
+      }
+      if (type === "all" || type === "edited") {
+        counts.edited = (client.editSnipes.get(channelId) || []).length;
+        client.editSnipes.delete(channelId);
+        lines.push(`**${counts.edited}** edited messages`);
+      }
+      if (type === "all" || type === "reaction" || type === "reactions") {
+        counts.reactions = (client.reactionSnipes.get(channelId) || []).length;
+        client.reactionSnipes.delete(channelId);
+        lines.push(`**${counts.reactions}** removed reactions`);
+      }
       const embed = new EmbedBuilder()
-        .setColor(BASE_COLOR)
+        .setColor(OK_COLOR)
         .setTitle(`${E.success} snipe history cleared`)
-        .setDescription(`cleared: ${cleared.join(", ")}.`);
+        .setDescription(`cleared ${lines.join(", ")} from this channel.`)
+        .setFooter({ text: "/snipe clear · only this channel" });
       return interaction.reply({ embeds: [embed], flags: 64 }).catch(() => {});
     }
 

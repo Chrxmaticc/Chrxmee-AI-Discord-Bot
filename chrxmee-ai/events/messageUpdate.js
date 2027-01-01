@@ -21,6 +21,7 @@ module.exports = {
         channelId: newMessage.channelId,
         channelName: newMessage.channel?.name || null,
         guildId: newMessage.guildId,
+        messageId: newMessage.id || null,
         timestamp: Date.now(),
       };
 
