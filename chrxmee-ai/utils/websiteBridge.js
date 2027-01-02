@@ -8,6 +8,7 @@ const express = require("express");
 const { ChannelType, PermissionFlagsBits } = require("discord.js");
 const { stripMassPings, NO_MENTIONS } = require("./mentions");
 const agentTools = require("../cogs/agent/tools");
+const { runPrefixCommand, normalizePayload } = require("./prefixCommand");
 
 class BridgeError extends Error {
   constructor(code, message) {
@@ -260,6 +261,237 @@ async function myServers(client, actorId) {
   return rows.filter(Boolean).slice(0, 40);
 }
 
+/* ── website: run bot commands + agent in a selected server/channel ── */
+
+function stripCustomEmoji(text) {
+  return String(text || "")
+    .replace(/<a?:[A-Za-z0-9_]+:\d+>/g, "")
+    .replace(/[ \t]+\n/g, "\n")
+    .trim();
+}
+
+/** Turn a reply payload (content, embeds, components) into plain text for the website. */
+function summarizeReply(raw) {
+  let p;
+  try { p = normalizePayload(raw); } catch { p = null; }
+  if (!p) return "";
+  const parts = [];
+  const add = (s) => {
+    const t = stripCustomEmoji(s);
+    if (t && !parts.includes(t)) parts.push(t);
+  };
+  if (p.content) add(p.content);
+  for (const e of p.embeds || []) {
+    const ej = e && typeof e.toJSON === "function" ? e.toJSON() : e;
+    if (!ej) continue;
+    if (ej.title) add(`**${ej.title}**`);
+    if (ej.description) add(ej.description);
+    for (const f of ej.fields || []) add(`${f.name ? `${f.name}: ` : ""}${f.value || ""}`);
+    if (ej.footer?.text) add(ej.footer.text);
+  }
+  if (Array.isArray(p.components) && p.components.length) {
+    const texts = [];
+    const walk = (node, depth = 0) => {
+      if (!node || typeof node !== "object" || depth > 6) return;
+      if (typeof node.content === "string") texts.push(node.content);
+      if (node.data && typeof node.data.content === "string") texts.push(node.data.content);
+      for (const c of node.components || []) walk(c, depth + 1);
+      for (const c of node.data?.components || []) walk(c, depth + 1);
+    };
+    for (const c of p.components) walk(c);
+    for (const t of texts) add(t);
+  }
+  return parts.join("\n").slice(0, 4000);
+}
+
+/** Proxy a channel so every bot reply is recorded while it still goes to the real channel. */
+function captureChannel(channel, sink, sent) {
+  const wrapMessage = (msg) => {
+    if (!msg || typeof msg !== "object") return msg;
+    return new Proxy(msg, {
+      get(target, prop) {
+        if (prop === "edit") {
+          return async (payload) => {
+            let norm;
+            try { norm = normalizePayload(payload); } catch { norm = payload; }
+            const edited = await target.edit(norm).catch(() => null);
+            if (edited) { sink.push(norm); sent.push(edited); }
+            return edited;
+          };
+        }
+        const value = Reflect.get(target, prop);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+  };
+  return new Proxy(channel, {
+    get(target, prop) {
+      if (prop === "send") {
+        return async (payload) => {
+          const norm = normalizePayload(payload);
+          sink.push(norm);
+          const msg = await target.send(norm);
+          sent.push(msg);
+          return wrapMessage(msg);
+        };
+      }
+      const value = Reflect.get(target, prop);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+
+function listBotCommands(client) {
+  const seen = new Set();
+  const list = [];
+  const add = (cmd) => {
+    const name = cmd?.data?.name;
+    if (!name || seen.has(name)) return;
+    seen.add(name);
+    try { list.push(cmd.data.toJSON()); } catch { /* skip broken command data */ }
+  };
+  const col = client.commands;
+  if (col) {
+    if (typeof col.forEach === "function") col.forEach((cmd) => add(cmd));
+    else if (Array.isArray(col)) col.forEach(add);
+  }
+  list.sort((a, b) => String(a.name).localeCompare(String(b.name)));
+  return list;
+}
+
+async function runBridgeCommand(client, guild, member, channelRef, commandName, rawArgs) {
+  const name = String(commandName || "").trim().replace(/^\//, "").toLowerCase();
+  if (!/^[a-z0-9_-]{1,40}$/.test(name)) throw new BridgeError("bad_command", "say which bot command to run.");
+  const col = client.commands;
+  const command = col?.get?.(name) || (typeof col?.find === "function" ? col.find((c) => c?.data?.name === name) : null);
+  if (!command || typeof command.execute !== "function") throw new BridgeError("unknown_command", `there is no bot command called /${name}.`);
+
+  const target = await agentTools.resolveGuildChannel(guild, channelRef).catch(() => null);
+  if (!target) throw new BridgeError("bad_channel", "pick a channel in that server first.");
+  if (typeof target.send !== "function" || target.isTextBased?.() === false) {
+    throw new BridgeError("bad_channel", `#${target.name} can't take messages. pick a text channel.`);
+  }
+
+  const argsText = String(rawArgs ?? "").slice(0, 1800).trim();
+  const sink = [];
+  const sent = [];
+  const proxyChannel = captureChannel(target, sink, sent);
+  const fakeMessage = {
+    id: `${Date.now()}`,
+    client,
+    guild,
+    guildId: guild.id,
+    channel: proxyChannel,
+    channelId: target.id,
+    author: member.user,
+    member,
+    createdTimestamp: Date.now(),
+    attachments: { first: () => null, size: 0 },
+    async reply(payload) {
+      try {
+        return await proxyChannel.send(payload);
+      } catch (err) {
+        sink.push({ content: `could not reply: ${cleanError(err)}` });
+        return null;
+      }
+    },
+  };
+
+  let result;
+  try {
+    result = await runPrefixCommand({
+      client,
+      message: fakeMessage,
+      command,
+      displayName: command.data.name,
+      parseText: argsText,
+      prefix: "/",
+    });
+  } catch (err) {
+    throw new BridgeError("command_failed", cleanError(err));
+  }
+
+  const replies = sink.map((p) => summarizeReply(p)).filter(Boolean);
+  const base = {
+    command: name,
+    server: { id: guild.id, name: guild.name },
+    channel: { id: target.id, name: target.name },
+    replies,
+  };
+  if (result?.message) {
+    return { ...base, ok: false, error: "command_denied", message: stripCustomEmoji(result.message).slice(0, 2000) };
+  }
+  const first = sent.find((m) => m && m.id);
+  const url = first ? `https://discord.com/channels/${guild.id}/${target.id}/${first.id}` : "";
+  return {
+    ...base,
+    ok: true,
+    message: replies.join("\n\n").slice(0, 4000) || `ran /${name} in #${target.name}.`,
+    ...(url ? { url } : {}),
+  };
+}
+
+async function runBridgeAgent(client, guild, member, channelRef, rawPrompt) {
+  const prompt = String(rawPrompt || "").trim().slice(0, 2000);
+  if (!prompt) throw new BridgeError("empty_prompt", "tell the agent what to change in the server.");
+  /* lazy require: the agent pulls in the AI stack, keep bridge startup light */
+  const state = require("../cogs/agent/state");
+  const runner = require("../cogs/agent/runner");
+  const cfg = state.getConfig(client, guild.id);
+  if (!state.canUseAgent(member, guild, cfg)) {
+    throw new BridgeError(
+      "agent_locked",
+      `the agent is locked in "${guild.name}". only server admins, the owner, or roles verified with /agent verify can use it.`
+    );
+  }
+
+  if (runner.UNDO_RE && runner.UNDO_RE.test(prompt)) {
+    const res = await runner.undoLastRun({ client, guild, state });
+    return {
+      ok: true,
+      server: { id: guild.id, name: guild.name },
+      text: (res.lines || []).join("\n") || "nothing to undo.",
+      actions: [],
+      undo: 0,
+      undone: true,
+    };
+  }
+
+  let where = "";
+  if (channelRef) {
+    try {
+      const ch = await agentTools.resolveGuildChannel(guild, channelRef);
+      where = `\n\n(web dashboard context: the user selected the channel #${ch.name} (${ch.id}). use it when you need a default channel unless they say otherwise. actions show up in Discord.)`;
+    } catch { /* channel is optional context */ }
+  }
+
+  let out;
+  try {
+    out = await runner.runAgent({ guild, member, prompt: prompt + where, verified: Boolean(cfg.verified) });
+  } catch (err) {
+    throw new BridgeError("agent_failed", cleanError(err));
+  }
+  const text = String(out?.text || "nothing changed.").trim();
+  const actions = Array.isArray(out?.actions) ? out.actions : [];
+  const undo = Array.isArray(out?.undo) ? out.undo : [];
+  if (undo.length) {
+    state.pushRun(client, guild.id, {
+      userId: member.id,
+      prompt,
+      text: text.slice(0, 600),
+      actions,
+      undo,
+    });
+  }
+  return {
+    ok: true,
+    server: { id: guild.id, name: guild.name },
+    text: text.slice(0, 4000),
+    actions: actions.slice(0, 40).map((a) => String(a).slice(0, 200)),
+    undo: undo.length,
+  };
+}
+
 async function handleBridge(client, payload) {
   const action = String(payload.action || "").trim();
   const actor = String(payload.actor || "").trim();
@@ -284,6 +516,10 @@ async function handleBridge(client, payload) {
 
   if (action === "dm") return await sendDm(client, actor, payload.target, payload.message);
   if (action === "my_servers") return { ok: true, servers: await myServers(client, actor) };
+  if (action === "commands") {
+    const commands = listBotCommands(client);
+    return { ok: true, commands, count: commands.length };
+  }
 
   if (action === "check") {
     // Look up an invite link (or server name). Works even when the bot is not in that server yet.
@@ -355,6 +591,16 @@ async function handleBridge(client, payload) {
     const limit = Math.min(50, Math.max(1, Math.floor(Number(payload.limit) || 15)));
     const out = await readMessages(guild, payload.channel, limit);
     return { ok: true, server: guild.name, ...out };
+  }
+
+  // Run any bot command, or the natural-language agent, in the selected channel.
+  if (action === "run_command" || action === "agent_run") {
+    const member = guild.members.cache.get(actor) || (await guild.members.fetch(actor).catch(() => null));
+    if (!member) throw new BridgeError("not_in_server", `your linked discord account is not a member of "${guild.name}".`);
+    if (action === "run_command") {
+      return await runBridgeCommand(client, guild, member, payload.channel, payload.command, payload.args ?? payload.text);
+    }
+    return await runBridgeAgent(client, guild, member, payload.channel, payload.prompt);
   }
 
   // Server changes reuse the bot's own admin agent tools. They need an administrator.
