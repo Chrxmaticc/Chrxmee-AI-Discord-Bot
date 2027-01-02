@@ -88,6 +88,19 @@ function resetAllForUser(guildId, executorId) {
   }
 }
 
+// total recorded activity for one action across every executor in a guild
+function guildActivity(guildId, action, windowMs = 60_000, now = Date.now()) {
+  const cutoff = now - windowMs;
+  const prefix = `${guildId}:`;
+  const suffix = `:${action}`;
+  let total = 0;
+  for (const [k, arr] of WINDOW) {
+    if (!k.startsWith(prefix) || !k.endsWith(suffix)) continue;
+    for (const ts of arr) if (ts >= cutoff) total++;
+  }
+  return total;
+}
+
 function resetGuild(guildId) {
   for (const k of WINDOW.keys())      if (k.startsWith(`${guildId}:`)) WINDOW.delete(k);
   for (const k of LONG_WINDOW.keys()) if (k.startsWith(`${guildId}:`)) LONG_WINDOW.delete(k);
@@ -138,7 +151,7 @@ function startGC() {
 module.exports = {
   record,
   countInWindow, countInLongWindow, countSpike,
-  reset, resetAllForUser, resetGuild,
+  reset, resetAllForUser, resetGuild, guildActivity,
   markWhitelistGrace, isRecentWhitelist,
   cleanup, startGC,
   _internal: { WINDOW, LONG_WINDOW, RATE_SPIKE },

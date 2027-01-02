@@ -127,6 +127,17 @@ async function onMemberAdd(member) {
   raidmode.recordJoin(member.guild.id);
   await raidmode.checkRaid(member.client, member.guild, "join").catch(() => {});
   await trust.checkIncomingAgainstNetwork(member.client, member).catch(() => {});
+
+  // anti-bot-add: a non-whitelisted member adding a bot is an instant trigger
+  if (member.user?.bot) {
+    const cfg = await store.getSettings(member.client.pool, member.guild.id);
+    if (!cfg.enabled) return;
+    const exec = await auditExec(member.guild, AuditLogEvent.BotAdd, cfg, member.id);
+    if (!exec) return;
+    await engine.handleEvent(member.client, member.guild, "botAdd", exec, {
+      memberId: member.id, botName: member.user.username,
+    });
+  }
 }
 
 async function onMemberRemove(member) {

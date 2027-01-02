@@ -311,6 +311,24 @@ async function baselineBump(pool, guildId, action) {
   );
 }
 
+// create zeroed baseline rows for every action so the baseline view always has
+// data right after antinuke is enabled.
+async function baselineSeed(pool, guildId, actions) {
+  const list = [...new Set((actions || []).map((a) => String(a).toLowerCase()).filter(Boolean))];
+  if (!list.length) return;
+  const params = [String(guildId)];
+  const rows = list.map((action, i) => {
+    params.push(action);
+    return `($1, $${i + 2}, 0, 0, 0, 0)`;
+  });
+  await pool.query(
+    `INSERT INTO antinuke_baseline (guild_id, action, sample_count, total_actions, peak_per_min, avg_per_min)
+     VALUES ${rows.join(", ")}
+     ON CONFLICT (guild_id, action) DO NOTHING`,
+    params
+  );
+}
+
 async function baselineGet(pool, guildId, action) {
   const { rows } = await pool.query(
     `SELECT sample_count, total_actions, peak_per_min, avg_per_min
@@ -414,7 +432,7 @@ module.exports = {
   getTrustedReceivers, getTrustedSources,
   recordNetworkBan, isNetworkBanned,
   // baseline
-  baselineBump, baselineGet, baselineAll,
+  baselineSeed, baselineBump, baselineGet, baselineAll,
   // pending
   pendingEnqueue, pendingCount, pendingDequeue,
   // lockdown

@@ -122,7 +122,13 @@ function nextPunishment(current) {
   return order[Math.min(order.length - 1, idx + 1)];
 }
 
-async function applyPunishment(client, guild, executorId, mode, reason) {
+function resolvePunishment(cfg, action) {
+  const override = cfg?.settings?.actionPunishments?.[action];
+  if (override && PUNISHMENTS[override]) return override;
+  return cfg?.punishment || "strip_kick";
+}
+
+async function applyPunishment(client, guild, executorId, mode, reason, options = {}) {
   const member = await guild.members.fetch(executorId).catch(() => null);
   if (!member) return { ok: false, reason: "member not found (may have left)" };
 
@@ -138,6 +144,27 @@ async function applyPunishment(client, guild, executorId, mode, reason) {
         await member.roles.set([], reason);
         result.actions.push("stripped all roles");
         break;
+
+      case "quarantine": {
+        const roleId = options.quarantineRoleId || null;
+        if (roleId) {
+          try {
+            await member.roles.set([roleId], reason);
+            result.actions.push("quarantined (lock role only)");
+            break;
+          } catch {
+            result.actions.push("quarantine role failed");
+          }
+        } else {
+          result.actions.push("quarantine role not set");
+        }
+        // fallback: strip roles and timeout so the user still loses power
+        try { await member.roles.set([], reason); result.actions.push("stripped all roles"); } catch {}
+        if (member.moderatable) {
+          try { await member.timeout(28 * 24 * 60 * 60 * 1000, reason); result.actions.push("timeout 28d"); } catch {}
+        }
+        break;
+      }
 
       case "timeout":
         if (member.moderatable) {
@@ -353,7 +380,7 @@ async function handleEvent(client, guild, action, executorId, detail = {}) {
     }
 
     // ── escalation check ──
-    let punishment = cfg.punishment;
+    let punishment = resolvePunishment(cfg, action);
     let escalated = false;
     if (cfg.settings.escalation?.enabled) {
       const prior = await store.countRecentOffenses(
@@ -374,7 +401,9 @@ async function handleEvent(client, guild, action, executorId, detail = {}) {
 
     // ── punish ──
     const reason = `antinuke: ${action} ×${trigger.count} in ${trigger.windowMs / 1000}s`;
-    const punishResult = await applyPunishment(client, guild, executorId, punishment, reason);
+    const punishResult = await applyPunishment(client, guild, executorId, punishment, reason, {
+      quarantineRoleId: cfg.settings.quarantineRole || null,
+    });
 
     // ── log ──
     await store.logEvent(client.pool, {
@@ -491,6 +520,7 @@ module.exports = {
   evaluateThreshold,
   evaluateSpike,
   applyPunishment,
+  resolvePunishment,
   nextPunishment,
   notifyGuild,
   panicSnapshot,

@@ -69,6 +69,15 @@ Set `NODE_ENV=production` or an HTTPS `DASHBOARD_BASE_URL` so session cookies us
 - `/owner bot` changes (pfp, banner, bio, username, status) are saved in Postgres and applied again on every restart. A saved avatar replaces the 30-minute avatar rotation and a saved status replaces the random heartbeat status. `/owner bot reset` clears saved fields.
 - The premium system is removed. Self prefix, AI temperature, AI embeds and embed color are free `/preference` options.
 
+### Antinuke
+- `/antinuke enable` turns protection on right away. It no longer forces 24h safe mode; pass `safe_mode:true` (and `safe_mode_minutes`) only if you want observe-only mode. `/antinuke settings safe-mode` changes it later.
+- `/antinuke baseline` always shows data: every action with live activity from the last 60s, learned average, sample count and its current trigger rule. Baseline rows are created when antinuke is enabled, so it works from the first minute.
+- `/antinuke status` shows every setting in one panel: state, mode, punishment, safe mode, escalation, rate spike, long window, raid mode, quarantine role, auto-panic, auto-restore, log channel, whitelist, lockdown, ignored items, baseline and recent detections.
+- Deep tuning lives in `/antinuke settings`: `safe-mode`, `action-punishment` (different punishment per action, like `channelDelete` → `ban`, or `default` to clear), `quarantine-role`, `escalation` (repeat window), `rate-spike` (server-wide burst detection), `long-window` (slow nuke detection) and `ignore-action`.
+- New `quarantine` punishment strips every role and gives only the quarantine role. If no quarantine role is set, it falls back to strip roles + 28-day timeout.
+- New `botAdd` detection: a non-whitelisted user adding a bot triggers antinuke instantly.
+- `/antinuke test [action]` previews an alert for any action with that action's threshold, window and punishment override.
+
 ## External Dependencies
 
 ### Third-Party Services

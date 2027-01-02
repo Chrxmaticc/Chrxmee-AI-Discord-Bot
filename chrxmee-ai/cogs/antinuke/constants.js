@@ -59,6 +59,7 @@ const DEFAULT_THRESHOLDS = {
   threadDelete:     5,
   threadCreate:     10,
   permEscalation:   1,   // granting dangerous perms = instant
+  botAdd:           1,   // a non-whitelisted user adding a bot = instant
 };
 
 // event key → primary window in ms (how far back to count)
@@ -85,6 +86,7 @@ const DEFAULT_WINDOWS = {
   threadDelete:     10_000,
   threadCreate:     10_000,
   permEscalation:   5000,
+  botAdd:           10_000,
 };
 
 // secondary long-window check (catches slow nukes)
@@ -109,12 +111,13 @@ const DEFAULT_AUDIT_RETRY = {
 
 // punishment modes
 const PUNISHMENTS = {
-  log_only:   { label: "log only (no action)", order: 0 },
-  strip:      { label: "remove all roles",     order: 1 },
-  timeout:    { label: "28-day timeout",       order: 2 },
-  kick:       { label: "kick",                 order: 3 },
-  ban:        { label: "ban + delete msgs",    order: 4 },
-  strip_kick: { label: "strip roles + kick",   order: 5 },
+  log_only:   { label: "log only (no action)",       order: 0 },
+  strip:      { label: "remove all roles",           order: 1 },
+  quarantine: { label: "quarantine (lock role only)", order: 2 },
+  timeout:    { label: "28-day timeout",             order: 3 },
+  kick:       { label: "kick",                       order: 4 },
+  ban:        { label: "ban + delete msgs",          order: 5 },
+  strip_kick: { label: "strip roles + kick",         order: 6 },
 };
 
 // escalation: same user triggering again within window upgrades punishment
@@ -150,10 +153,11 @@ const DEFAULT_RAID = {
   minAccountAgeDays: 7,
 };
 
-// safe mode on new guild join
+// safe mode: observe only for a chosen time. off by default so enabling
+// antinuke protects the server right away.
 const DEFAULT_SAFE_MODE = {
-  enabled:  true,
-  duration: 24 * 60 * 60 * 1000,   // 24h
+  enabled:  false,
+  duration: 60 * 60 * 1000,        // default 1h when turned on
 };
 
 // notification config
@@ -197,6 +201,8 @@ function defaultSettings() {
     trust:        { ...DEFAULT_TRUST },
     ignoreChannels: [],   // channel ids where antinuke is skipped
     ignoreActions:  [],   // action keys to skip entirely
+    actionPunishments: {}, // per-action punishment overrides, like { channelDelete: "ban" }
+    quarantineRole: null,  // role id used by the quarantine punishment
     panicOnTrigger: true, // auto-panic snapshot before punish
     autoRestore:    false,
     updatedAt:      0,
