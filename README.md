@@ -65,7 +65,7 @@ Set `NODE_ENV=production` or an HTTPS `DASHBOARD_BASE_URL` so session cookies us
 - `/namestyle` opens one simple menu with dropdowns for font, effect, and colors (plus a reset button) and applies each pick right away.
 - Media consent is off by default. `/quote` blocks using another user's name or avatar until that user runs `/preference media-consent allowed:true`.
 - `/snipe deleted|edited|reaction` opens a browser with buttons to step through the last 500 messages per channel. `/snipe clear` (Manage Messages) wipes the channel history.
-- `/toggle command|plugin|list|reset` (Manage Server) turns single commands or whole plugins off or on for a server. Disabled commands are blocked in slash and prefix use and hidden from `/help`.
+- `/toggle command|plugin|list|reset` (Manage Server) turns single commands, single subcommands, or whole plugins off or on for a server. Subcommands use their path, like `/toggle command name:snipe clear enabled:false`, which blocks `/snipe clear` and `!snipe clear` while `/snipe deleted` still works. From chat, `!toggle command snipe clear false` works too. Disabled commands and subcommands are blocked in slash and prefix use, aliases included, and hidden from `/help`.
 - `/owner bot` changes (pfp, banner, bio, username, status) are saved in Postgres and applied again on every restart. A saved avatar replaces the 30-minute avatar rotation and a saved status replaces the random heartbeat status. `/owner bot reset` clears saved fields.
 - The premium system is removed. Self prefix, AI temperature, AI embeds and embed color are free `/preference` options.
 

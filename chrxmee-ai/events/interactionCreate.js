@@ -209,13 +209,20 @@ module.exports = {
       const command = client.commands.get(interaction.commandName);
       if (!command) return;
 
-      // server admins can turn commands or whole plugins off with /toggle
+      // server admins can turn commands, subcommands or whole plugins off with /toggle
       if (interaction.isChatInputCommand() && interaction.guildId && client.pool) {
         try {
-          const disabled = await isCommandDisabled(client.pool, interaction.guildId, interaction.commandName);
+          let subPath = null;
+          try {
+            const group = interaction.options.getSubcommandGroup(false);
+            const sub = interaction.options.getSubcommand(false);
+            if (sub) subPath = [interaction.commandName, group, sub].filter(Boolean).join(" ");
+          } catch {}
+          const disabled = await isCommandDisabled(client.pool, interaction.guildId, interaction.commandName, subPath);
           if (disabled) {
+            const label = subPath || interaction.commandName;
             return interaction.reply({
-              content: `\`/${interaction.commandName}\` is disabled in this server. an admin can turn it on with \`/toggle\`.`,
+              content: `\`/${label}\` is disabled in this server. an admin can turn it on with \`/toggle\`.`,
               flags: 64,
             }).catch(() => {});
           }

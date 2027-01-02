@@ -43,6 +43,7 @@ function buildModules(client, toggles) {
       const json = command.data.toJSON();
       subs = (json.options || [])
         .filter((opt) => opt.type === 1 || opt.type === 2)
+        .filter((opt) => !toggles.disabledSubcommands?.has(`${command.data.name} ${opt.name}`.toLowerCase()))
         .map((opt) => opt.name);
     } catch {}
     mod.commands.push({
@@ -217,7 +218,7 @@ module.exports = {
 
   async execute(interaction, client) {
     const resolvedClient = client || interaction.client;
-    let toggles = { disabledCommands: new Set(), disabledPlugins: new Set() };
+    let toggles = { disabledCommands: new Set(), disabledPlugins: new Set(), disabledSubcommands: new Set() };
     try {
       toggles = await getGuildToggles(resolvedClient?.pool, interaction.guildId);
     } catch {}

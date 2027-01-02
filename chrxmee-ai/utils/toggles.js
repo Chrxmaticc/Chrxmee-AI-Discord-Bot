@@ -1,6 +1,7 @@
 // utils/toggles.js
-// Per-server command and plugin ("module") toggles. A disabled command or
-// plugin is blocked in slash and prefix use.
+// Per-server command, subcommand and plugin ("module") toggles. A disabled
+// command, subcommand or plugin is blocked in slash and prefix use.
+// Subcommands are stored as their full path, like `snipe clear`.
 
 const { getModuleIdForCommand } = require("./modules");
 
@@ -32,8 +33,16 @@ async function setGuildToggle(pool, guildId, kind, name, enabled, userId = null)
   );
 }
 
+function normalizePath(value) {
+  return String(value || "").trim().toLowerCase().replace(/^[!/]+/, "").replace(/\s+/g, " ");
+}
+
+function subcommandPath(commandName, group, sub) {
+  return [commandName, group, sub].filter(Boolean).map((part) => String(part).toLowerCase()).join(" ");
+}
+
 async function getGuildToggles(pool, guildId) {
-  const out = { disabledCommands: new Set(), disabledPlugins: new Set() };
+  const out = { disabledCommands: new Set(), disabledPlugins: new Set(), disabledSubcommands: new Set() };
   if (!pool || !guildId) return out;
   try {
     await ensureTables(pool);
@@ -43,25 +52,33 @@ async function getGuildToggles(pool, guildId) {
     );
     for (const row of res.rows) {
       if (row.enabled) continue;
-      if (row.kind === "command") out.disabledCommands.add(String(row.name).toLowerCase());
-      if (row.kind === "plugin") out.disabledPlugins.add(String(row.name).toLowerCase());
+      const name = String(row.name).toLowerCase();
+      if (row.kind === "command") out.disabledCommands.add(name);
+      if (row.kind === "plugin") out.disabledPlugins.add(name);
+      if (row.kind === "subcommand") out.disabledSubcommands.add(normalizePath(name));
     }
   } catch {}
   return out;
 }
 
-async function isCommandDisabled(pool, guildId, commandName) {
+async function isCommandDisabled(pool, guildId, commandName, subPath = null) {
   if (!pool || !guildId) return false;
   const name = String(commandName || "").toLowerCase();
   if (!name || name === "toggle") return false;
   try {
     await ensureTables(pool);
     const plugin = getModuleIdForCommand(name);
-    const res = await pool.query(
+    const path = subPath ? normalizePath(subPath) : null;
+    let sql =
       `SELECT kind, name, enabled FROM guild_toggles
-       WHERE guild_id = $1 AND ((kind = 'command' AND name = $2) OR (kind = 'plugin' AND name = $3))`,
-      [String(guildId), name, plugin]
-    );
+       WHERE guild_id = $1 AND ((kind = 'command' AND name = $2) OR (kind = 'plugin' AND name = $3)`;
+    const params = [String(guildId), name, plugin];
+    if (path) {
+      sql += ` OR (kind = 'subcommand' AND name = $4)`;
+      params.push(path);
+    }
+    sql += `)`;
+    const res = await pool.query(sql, params);
     return res.rows.some((row) => !row.enabled);
   } catch {
     return false;
@@ -108,6 +125,8 @@ async function clearGuildToggles(pool, guildId, kind = null, name = null) {
 
 module.exports = {
   ensureTables,
+  normalizePath,
+  subcommandPath,
   setGuildToggle,
   getGuildToggles,
   isCommandDisabled,

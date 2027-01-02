@@ -534,6 +534,12 @@ async function parseCommandArgs({ command, parseText, forcedGroup, forcedSub, me
     }
   }
 
+  // `!toggle command snipe clear false` keeps the subcommand path as the name.
+  if (command?.data?.name === "toggle" && sub === "command" && text && !/\b(name|enabled)\s*[:=]/i.test(text)) {
+    const m = text.match(/^(.*\S)\s+(true|false|yes|no|on|off|enable|disable|enabled|disabled)$/i);
+    if (m) text = `name: ${m[1]} enabled: ${m[2]}`;
+  }
+
   const parsed = await parseOptions(text, optionDefs, message);
   return { group, sub, optionDefs, defaultMemberPermissions: meta.default_member_permissions ?? null, ...parsed };
 }
@@ -726,6 +732,15 @@ async function runPrefixCommand({ client, message, command, displayName, parseTe
   if (parsed.error) return { message: parsed.error };
 
   const { group, sub, optionDefs, entries, missing, errors } = parsed;
+
+  // subcommands can be turned off on their own with /toggle command
+  if (client.pool && message.guildId && sub) {
+    const subPath = [command.data.name, group, sub].filter(Boolean).join(" ");
+    const subDisabled = await isCommandDisabled(client.pool, message.guildId, command.data.name, subPath).catch(() => false);
+    if (subDisabled) {
+      return { message: `${E.error} \`/${subPath}\` is disabled in this server. an admin can turn it on with \`/toggle\`.` };
+    }
+  }
 
   // Slash commands can limit who sees them with default_member_permissions.
   // Prefix commands must enforce the same rule by hand.
