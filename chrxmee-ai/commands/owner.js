@@ -553,8 +553,8 @@ module.exports = {
               )))
         .addSubcommand(s =>
           s.setName("say").setDescription("make chromed say something in a channel")
-            .addChannelOption(o => o.setName("channel").setDescription("where to say it (default: this channel)").setRequired(false))
-            .addStringOption(o => o.setName("text").setDescription("what to say").setRequired(true)))
+            .addStringOption(o => o.setName("text").setDescription("what to say").setRequired(true))
+            .addChannelOption(o => o.setName("channel").setDescription("where to say it (default: this channel)").setRequired(false)))
         .addSubcommand(s =>
           s.setName("dm").setDescription("make chromed dm a user")
             .addUserOption(o => o.setName("user").setDescription("who to dm").setRequired(true))
