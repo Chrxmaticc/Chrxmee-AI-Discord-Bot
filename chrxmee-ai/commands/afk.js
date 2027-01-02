@@ -1,4 +1,4 @@
-const { SlashCommandBuilder, EmbedBuilder } = require("discord.js");
+const { SlashCommandBuilder, EmbedBuilder, MessageFlags } = require("discord.js");
 
 const E = {
   success: "<:Verified_Icon:1527194184841167010>",
@@ -9,41 +9,51 @@ const E = {
   sleep: "<:hello_kitty_hide:1530376139854577735>",
 };
 
+const ACCENT = 0x7c7ce0;
+const ERROR = 0xff3b3b;
+
+function box(title, description, color = ACCENT) {
+  return new EmbedBuilder().setColor(color).setTitle(title).setDescription(description).setTimestamp();
+}
+
 module.exports = {
   data: new SlashCommandBuilder()
     .setName("afk")
     .setDescription("set, remove, or customize your afk status")
-    .addSubcommand(sub => sub.setName("set").setDescription("set afk with reason")
-      .addStringOption(opt => opt.setName("reason").setDescription("why you're afk (uses default if empty)").setRequired(false))
+    .addSubcommand((sub) => sub.setName("set").setDescription("set afk with a reason")
+      .addStringOption((opt) => opt.setName("reason").setDescription("why you are afk (uses default if empty)").setRequired(false))
     )
-    .addSubcommand(sub => sub.setName("remove").setDescription("remove your afk status"))
-    .addSubcommand(sub => sub.setName("check").setDescription("check someone's afk status")
-      .addUserOption(opt => opt.setName("user").setDescription("user to check").setRequired(true))
+    .addSubcommand((sub) => sub.setName("remove").setDescription("remove your afk status"))
+    .addSubcommand((sub) => sub.setName("check").setDescription("check someone's afk status")
+      .addUserOption((opt) => opt.setName("user").setDescription("user to check").setRequired(true))
     )
-    .addSubcommand(sub => sub.setName("customize").setDescription("set your default afk messages and styles")
-      .addStringOption(opt => opt.setName("away").setDescription("default away message when someone mentions you").setRequired(false))
-      .addStringOption(opt => opt.setName("return").setDescription("default return message when you come back").setRequired(false))
-      .addStringOption(opt => opt.setName("away_style").setDescription("embed or text for away message").setRequired(false)
+    .addSubcommand((sub) => sub.setName("customize").setDescription("set your default afk messages and styles")
+      .addStringOption((opt) => opt.setName("away").setDescription("default away message when someone mentions you").setRequired(false))
+      .addStringOption((opt) => opt.setName("return").setDescription("default return message when you come back").setRequired(false))
+      .addStringOption((opt) => opt.setName("away_style").setDescription("embed or text for away message").setRequired(false)
         .addChoices({ name: "embed", value: "embed" }, { name: "text", value: "text" }))
-      .addStringOption(opt => opt.setName("return_style").setDescription("embed or text for return message").setRequired(false)
+      .addStringOption((opt) => opt.setName("return_style").setDescription("embed or text for return message").setRequired(false)
         .addChoices({ name: "embed", value: "embed" }, { name: "text", value: "text" }))
     ),
 
   async execute(interaction) {
     const isButtonSim = interaction.isButton && interaction.isButton();
-    if (!isButtonSim) {
-      try { await interaction.deferReply({ ephemeral: true }); } catch { try { await interaction.deferReply(); } catch {} }
-    }
-
     const pool = interaction.client.pool;
     const sub = interaction.options.getSubcommand();
     const guildId = interaction.guildId;
     const userId = interaction.user.id;
+    const ephemeral = sub === "set" || sub === "customize";
 
-    const sendEmbed = async (title, description, color = 0x7c7ce0, ephemeral = true) => {
-      const embed = new EmbedBuilder().setColor(color).setTitle(title).setDescription(description);
-      return interaction.editReply({ embeds: [embed], ephemeral }).catch(() => interaction.followUp({ embeds: [embed], ephemeral }));
-    };
+    if (!isButtonSim) {
+      try {
+        await interaction.deferReply(ephemeral ? { flags: MessageFlags.Ephemeral } : {});
+      } catch {
+        try { await interaction.deferReply(); } catch {}
+      }
+    }
+
+    const sendEmbed = (embed) =>
+      interaction.editReply({ embeds: [embed] }).catch(() => interaction.followUp({ embeds: [embed] }).catch(() => {}));
 
     try {
       if (sub === "customize") {
@@ -53,7 +63,7 @@ module.exports = {
         const returnStyle = interaction.options.getString("return_style");
 
         if (!away && !ret && !awayStyle && !returnStyle) {
-          return sendEmbed(`${E.error} nothing to set`, `${E.angry} provide at least one setting.`, 0xff0000);
+          return sendEmbed(box(`${E.error} nothing to set`, `${E.angry} give at least one setting: away, return, away_style or return_style.`, ERROR));
         }
 
         const existing = await pool.query(`SELECT * FROM afk_prefs WHERE user_id=$1 AND guild_id=$2`, [userId, guildId]);
@@ -61,7 +71,7 @@ module.exports = {
           await pool.query(
             `INSERT INTO afk_prefs (user_id, guild_id, away_message, return_message, away_type, return_type)
              VALUES ($1,$2,$3,$4,$5,$6)`,
-            [userId, guildId, away || null, ret || null, awayStyle || 'embed', returnStyle || 'embed']
+            [userId, guildId, away || null, ret || null, awayStyle || "embed", returnStyle || "embed"]
           );
         } else {
           await pool.query(
@@ -74,7 +84,7 @@ module.exports = {
             [away, ret, awayStyle, returnStyle, userId, guildId]
           );
         }
-        return sendEmbed(`${E.success} afk settings saved`, `${E.agree} your custom afk messages/styles are set.`);
+        return sendEmbed(box(`${E.success} afk settings saved`, `${E.agree} your custom afk messages and styles are set.`, 0x57f287));
       }
 
       if (sub === "set") {
@@ -88,7 +98,7 @@ module.exports = {
            DO UPDATE SET reason = $3, since = NOW()`,
           [userId, guildId, awayMsg]
         );
-        return sendEmbed(`${E.sleep} afk set`, `${E.success} you're now afk: **${awayMsg}**`);
+        return sendEmbed(box(`${E.sleep} afk set`, `you are now afk: **${awayMsg}**\n-# you stay afk until you talk again or use \`/afk remove\`.`));
       }
 
       if (sub === "remove") {
@@ -97,20 +107,16 @@ module.exports = {
           [userId, guildId]
         );
         if (result.rows.length === 0) {
-          return sendEmbed(`${E.error} not afk`, `${E.angry} you aren't afk.`, 0xff0000);
+          return sendEmbed(box(`${E.error} not afk`, `${E.angry} you are not afk right now.`, ERROR));
         }
         const prefs = await pool.query(`SELECT return_message, return_type FROM afk_prefs WHERE user_id=$1 AND guild_id=$2`, [userId, guildId]);
         const retMsg = prefs.rows[0]?.return_message || "welcome back!";
         const retType = prefs.rows[0]?.return_type || "embed";
 
         if (retType === "text") {
-          return interaction.editReply({ content: `${E.success} ${retMsg}`, ephemeral: false });
-        } else {
-          return interaction.editReply({
-            embeds: [new EmbedBuilder().setColor(0x7c7ce0).setTitle(`${E.agree} afk removed`).setDescription(`${E.success} ${retMsg}`)],
-            ephemeral: false,
-          });
+          return interaction.editReply({ content: `${E.success} ${retMsg}` }).catch(() => {});
         }
+        return sendEmbed(box(`${E.agree} welcome back`, `${E.success} ${retMsg}`));
       }
 
       if (sub === "check") {
@@ -120,20 +126,21 @@ module.exports = {
           [target.id, guildId]
         );
         if (!res.rows[0]) {
-          return sendEmbed(`${E.ai} not afk`, `${E.agree} ${target.username} is not afk.`, 0x7c7ce0, false);
+          return sendEmbed(box(`${E.ai} afk check`, `**${target.username}** is not afk.`));
         }
         const { reason, since } = res.rows[0];
         const embed = new EmbedBuilder()
-          .setColor(0x7c7ce0)
-          .setTitle(`${E.sleep} afk status`)
+          .setColor(ACCENT)
+          .setAuthor({ name: target.username, iconURL: target.displayAvatarURL({ size: 128 }) })
+          .setTitle(`${E.sleep} afk check`)
           .setDescription(`${target} is afk: **${reason}**`)
           .addFields({ name: "since", value: `<t:${Math.floor(new Date(since).getTime() / 1000)}:R>`, inline: true })
           .setTimestamp();
-        return interaction.editReply({ embeds: [embed], ephemeral: false }).catch(() => interaction.followUp({ embeds: [embed] }));
+        return sendEmbed(embed);
       }
     } catch (err) {
       console.error("afk command error:", err);
-      return sendEmbed(`${E.error} error`, `${E.angry} ${err.message}`, 0xff0000);
+      return sendEmbed(box(`${E.error} afk error`, `${E.angry} ${String(err.message || err).slice(0, 200)}`, ERROR));
     }
   },
 };

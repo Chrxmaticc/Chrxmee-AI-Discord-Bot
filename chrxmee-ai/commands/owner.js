@@ -189,14 +189,16 @@ async function handleDev(interaction, client, sub) {
   }
 
   if (sub === "say") {
-    const channel = interaction.options.getChannel("channel");
+    const channel = interaction.options.getChannel("channel") || interaction.channel;
     const text = interaction.options.getString("text");
     try {
-      await channel.send(text);
-      return interaction.editReply(`✅ Sent message to ${channel}.`);
+      await channel.send({ content: text, allowedMentions: { parse: ["users"], repliedUser: false } });
+      const deleted = await interaction.deleteReply().then(() => true).catch(() => false);
+      if (!deleted) await interaction.editReply({ content: "-# sent." }).catch(() => {});
     } catch (err) {
-      return interaction.editReply(`❌ Failed to send: ${err.message}`);
+      return interaction.editReply({ content: `${E.error} could not send: ${String(err.message || err).slice(0, 180)}` }).catch(() => {});
     }
+    return;
   }
 
   if (sub === "dm") {
@@ -551,7 +553,7 @@ module.exports = {
               )))
         .addSubcommand(s =>
           s.setName("say").setDescription("make chromed say something in a channel")
-            .addChannelOption(o => o.setName("channel").setDescription("where to say it").setRequired(true))
+            .addChannelOption(o => o.setName("channel").setDescription("where to say it (default: this channel)").setRequired(false))
             .addStringOption(o => o.setName("text").setDescription("what to say").setRequired(true)))
         .addSubcommand(s =>
           s.setName("dm").setDescription("make chromed dm a user")

@@ -1,22 +1,33 @@
 const { SlashCommandBuilder, EmbedBuilder } = require("discord.js");
 
 const E = {
-  success: "<:Verified_Icon:1527194184841167010>",
-  error: "<:no:1530373946795364362>",
   ai: "<:Chrxmaticc_AI:1480094799292928132>",
-  agree: "<:agreed:1525639597135237131>",
+  error: "<:no:1530373946795364362>",
   angry: "<:angry_cry:1526029511882440744>",
-  sneaky: "<:sneaky:1527401423690792970>",
-  money_cry: "<:Money_Cry_Son:1526538340264841257>",
-  cringe_laugh: "<:Cringe_Laughing_Son:1526539082564374710>",
-  point_laugh: "<:PointAndLaughingEmoji:1525657154567016469>",
 };
+
+const ACCENT = 0x7c7ce0;
+const ERROR = 0xff3b3b;
+
+function buildWeatherEmbed(city, condition, fields, source) {
+  return new EmbedBuilder()
+    .setColor(ACCENT)
+    .setTitle(`${E.ai} weather · ${city}`)
+    .setDescription(`**${condition || "unknown"}**`)
+    .addFields(fields)
+    .setFooter({ text: `data from ${source}` })
+    .setTimestamp();
+}
+
+function reply(interaction, embed) {
+  return interaction.editReply({ embeds: [embed] }).catch(() => interaction.followUp({ embeds: [embed] }).catch(() => {}));
+}
 
 module.exports = {
   data: new SlashCommandBuilder()
     .setName("weather")
     .setDescription("get the current weather for a city")
-    .addStringOption(option => option.setName("city").setDescription("the city to check").setRequired(true)),
+    .addStringOption((option) => option.setName("city").setDescription("the city to check").setRequired(true)),
 
   async execute(interaction) {
     const isButtonSim = interaction.isButton && interaction.isButton();
@@ -33,18 +44,18 @@ module.exports = {
         const data = await res.json();
         const current = data.current_condition?.[0];
         if (current) {
-          const embed = new EmbedBuilder()
-            .setColor(0x7c7ce0)
-            .setTitle(`${E.ai} weather in ${city}`)
-            .addFields(
-              { name: "temperature", value: `${current.temp_C}°C (${current.temp_F}°F)`, inline: true },
-              { name: "condition", value: current.weatherDesc?.[0]?.value || "unknown", inline: true },
+          const embed = buildWeatherEmbed(
+            city,
+            current.weatherDesc?.[0]?.value || "unknown",
+            [
+              { name: "temperature", value: `${current.temp_C}°c · ${current.temp_F}°f`, inline: true },
+              { name: "feels like", value: `${current.FeelsLikeC}°c`, inline: true },
               { name: "humidity", value: `${current.humidity}%`, inline: true },
-              { name: "wind", value: `${current.windspeedKmph} km/h`, inline: true }
-            )
-            .setFooter({ text: "data from wttr.in" })
-            .setTimestamp();
-          return interaction.editReply({ embeds: [embed] }).catch(() => interaction.followUp({ embeds: [embed] }));
+              { name: "wind", value: `${current.windspeedKmph} km/h`, inline: true },
+            ],
+            "wttr.in"
+          );
+          return reply(interaction, embed);
         }
       }
     } catch (err) {
@@ -53,30 +64,28 @@ module.exports = {
 
     // ─── API 2: Open-Meteo (geocoding + current weather) ───
     try {
-      // step 1: geocode city to lat/lon
       const geoRes = await fetch(`https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(city)}&count=1`);
       if (geoRes.ok) {
         const geoData = await geoRes.json();
         const place = geoData.results?.[0];
         if (place) {
           const { latitude, longitude } = place;
-          // step 2: fetch weather
           const weatherRes = await fetch(`https://api.open-meteo.com/v1/forecast?latitude=${latitude}&longitude=${longitude}&current_weather=true`);
           if (weatherRes.ok) {
             const weatherData = await weatherRes.json();
             const cw = weatherData.current_weather;
             if (cw) {
-              const embed = new EmbedBuilder()
-                .setColor(0x7c7ce0)
-                .setTitle(`${E.ai} weather in ${place.name || city}`)
-                .addFields(
-                  { name: "temperature", value: `${cw.temperature}°C`, inline: true },
+              const embed = buildWeatherEmbed(
+                place.name || city,
+                "current weather",
+                [
+                  { name: "temperature", value: `${cw.temperature}°c`, inline: true },
                   { name: "wind speed", value: `${cw.windspeed} km/h`, inline: true },
-                  { name: "wind direction", value: `${cw.winddirection}°`, inline: true }
-                )
-                .setFooter({ text: "data from open-meteo" })
-                .setTimestamp();
-              return interaction.editReply({ embeds: [embed] }).catch(() => interaction.followUp({ embeds: [embed] }));
+                  { name: "wind direction", value: `${cw.winddirection}°`, inline: true },
+                ],
+                "open-meteo"
+              );
+              return reply(interaction, embed);
             }
           }
         }
@@ -93,18 +102,18 @@ module.exports = {
           const data = await res.json();
           const cur = data.current;
           if (cur) {
-            const embed = new EmbedBuilder()
-              .setColor(0x7c7ce0)
-              .setTitle(`${E.ai} weather in ${data.location?.name || city}`)
-              .addFields(
-                { name: "temperature", value: `${cur.temp_c}°C (${cur.temp_f}°F)`, inline: true },
-                { name: "condition", value: cur.condition?.text || "unknown", inline: true },
+            const embed = buildWeatherEmbed(
+              data.location?.name || city,
+              cur.condition?.text || "unknown",
+              [
+                { name: "temperature", value: `${cur.temp_c}°c · ${cur.temp_f}°f`, inline: true },
+                { name: "feels like", value: `${cur.feelslike_c}°c`, inline: true },
                 { name: "humidity", value: `${cur.humidity}%`, inline: true },
-                { name: "wind", value: `${cur.wind_kph} km/h`, inline: true }
-              )
-              .setFooter({ text: "data from weatherapi" })
-              .setTimestamp();
-            return interaction.editReply({ embeds: [embed] }).catch(() => interaction.followUp({ embeds: [embed] }));
+                { name: "wind", value: `${cur.wind_kph} km/h`, inline: true },
+              ],
+              "weatherapi"
+            );
+            return reply(interaction, embed);
           }
         }
       } catch (err) {
@@ -112,14 +121,13 @@ module.exports = {
       }
     }
 
-    // if all failed
     const errorEmbed = new EmbedBuilder()
-      .setColor(0xff0000)
-      .setTitle(`${E.error} couldn't get weather`)
-      .setDescription(`${E.angry} couldn't find weather for **${city}**! check the spelling or try again.`)
+      .setColor(ERROR)
+      .setTitle(`${E.error} could not get weather`)
+      .setDescription(`${E.angry} could not find weather for **${city}**. check the spelling or try again.`)
       .setFooter({ text: "all weather sources are down" })
       .setTimestamp();
 
-    return interaction.editReply({ embeds: [errorEmbed] }).catch(() => interaction.followUp({ embeds: [errorEmbed] }));
+    return reply(interaction, errorEmbed);
   },
 };

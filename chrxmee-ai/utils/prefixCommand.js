@@ -524,6 +524,16 @@ async function parseCommandArgs({ command, parseText, forcedGroup, forcedSub, me
     }
   }
 
+  // `!say hello everyone #general` keeps the whole message and pulls the
+  // trailing channel out when it matches a real channel.
+  if (command?.data?.name === "say" && text && !/\b(message|channel)\s*[:=]/i.test(text)) {
+    const tail = text.match(/^(.*\S)\s+(<#\d+>|#[^\s]+)$/s);
+    if (tail) {
+      const ch = await resolveChannel(message, tail[2]).catch(() => null);
+      if (ch) text = `message: ${tail[1]} channel: ${tail[2]}`;
+    }
+  }
+
   const parsed = await parseOptions(text, optionDefs, message);
   return { group, sub, optionDefs, defaultMemberPermissions: meta.default_member_permissions ?? null, ...parsed };
 }

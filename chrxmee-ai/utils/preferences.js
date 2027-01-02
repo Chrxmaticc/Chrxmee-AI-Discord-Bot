@@ -41,18 +41,45 @@ const DEFAULT_PREFERENCES = Object.freeze({
 });
 
 // cubed style: a 3D cube made from block characters. The top and bottom
-// faces are fixed width, and every content line gets a left wall.
+// faces are fixed width. Plain content lines get a left wall, but markdown
+// blocks (headings, quotes, subtext, lists and code blocks) must stay at the
+// start of the line so Discord renders them correctly.
 const CUBE_WIDTH = 24;
 const CUBE_MARK = "▣";
 const CUBE_WALL = "▐ ";
 const CUBE_TOP = `${"▄".repeat(CUBE_WIDTH + 1)}\n▛${"▀".repeat(CUBE_WIDTH)}▜`;
 const CUBE_BOTTOM = `▙${"▄".repeat(CUBE_WIDTH)}▟\n${"▀".repeat(CUBE_WIDTH)}▘`;
+const CUBE_FENCE = /^(`{3,}|~{3,})/;
+const CUBE_MARKDOWN_BLOCK = /^\s*(?:#{1,6}\s|>|-#\s|[-+*]\s|\d+[.)]\s)/;
 
 function prefixCubeLines(text) {
-  return String(text ?? "")
-    .split("\n")
-    .map((line) => (line.length ? `${CUBE_WALL}${line}` : "▐"))
-    .join("\n");
+  const lines = String(text ?? "").split("\n");
+  const out = [];
+  let fence = null;
+  for (const line of lines) {
+    const fenceMatch = line.trim().match(CUBE_FENCE);
+    if (fenceMatch) {
+      const kind = fenceMatch[1][0];
+      if (!fence) fence = kind;
+      else if (fence === kind) fence = null;
+      out.push(line);
+      continue;
+    }
+    if (fence) {
+      out.push(line);
+      continue;
+    }
+    if (!line.trim()) {
+      out.push("▐");
+      continue;
+    }
+    if (CUBE_MARKDOWN_BLOCK.test(line)) {
+      out.push(line);
+      continue;
+    }
+    out.push(`${CUBE_WALL}${line}`);
+  }
+  return out.join("\n");
 }
 
 function isCubeContainer(json) {

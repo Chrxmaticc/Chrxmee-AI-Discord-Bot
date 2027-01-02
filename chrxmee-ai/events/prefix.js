@@ -32,7 +32,7 @@ function loadPrefixCommands(client) {
 }
 
 async function runBuiltin(commandName, message, client, pool) {
-  if (commandName === "ping") return message.reply(`${E.agree} pong!`);
+  if (commandName === "ping") return message.reply(`-# ${E.agree} pong · \`${Math.round(client.ws?.ping || 0)}ms\``);
   if (commandName === "id") {
     return message.reply(`${E.ai} client id: ${client.user.id}\ntag: ${client.user.tag}`);
   }

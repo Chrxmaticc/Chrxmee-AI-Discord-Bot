@@ -1,16 +1,13 @@
 const { SlashCommandBuilder, EmbedBuilder, version: discordJsVersion } = require("discord.js");
 
 const E = {
-  success: "<:Verified_Icon:1527194184841167010>",
-  error: "<:no:1530373946795364362>",
   ai: "<:Chrxmaticc_AI:1480094799292928132>",
-  agree: "<:agreed:1525639597135237131>",
-  angry: "<:angry_cry:1526029511882440744>",
-  sneaky: "<:sneaky:1527401423690792970>",
-  money_cry: "<:Money_Cry_Son:1526538340264841257>",
-  cringe_laugh: "<:Cringe_Laughing_Son:1526539082564374710>",
-  point_laugh: "<:PointAndLaughingEmoji:1525657154567016469>",
+  settings: "<:Settings:1525601248278216725>",
+  timer: "<:Timer:1559004828733018203>",
+  brain: "<:Brain:1560402629014716558>",
 };
+
+const ACCENT = 0x7c7ce0;
 
 const MODEL_LABELS = {
   genius: "genius (gpt-oss-120b)",
@@ -21,6 +18,11 @@ const MODEL_LABELS = {
   vision: "vision (qwen 27b)",
   agent: "agent (compound)",
 };
+
+function truncate(text, max = 100) {
+  const str = String(text || "");
+  return str.length > max ? `${str.slice(0, max - 1)}…` : str;
+}
 
 module.exports = {
   data: new SlashCommandBuilder()
@@ -41,37 +43,30 @@ module.exports = {
 
     const modelKey = userData.model || "genius";
     const modelLabel = MODEL_LABELS[modelKey] || MODEL_LABELS.genius;
-
-    // uptime
-    const uptimeMs = client.uptime || 0;
-    const uptimeStr = msToTime(uptimeMs);
-
-    // ping
-    const ping = Math.round(client.ws.ping);
-
-    // server & user count
+    const uptimeStr = msToTime(client.uptime || 0);
+    const ping = Math.round(client.ws?.ping || 0);
     const serverCount = client.guilds.cache.size;
     const userCount = client.users.cache.size;
 
     const embed = new EmbedBuilder()
-      .setColor(0x7c7ce0) // periwinkle
+      .setColor(ACCENT)
       .setTitle(`${E.ai} chromed status`)
+      .setDescription(`**chromed 2.0** · up **${uptimeStr}** · \`${ping}ms\` ping\n-# live state and your personal ai settings.`)
       .addFields(
-        { name: "bot version", value: "**2.00**", inline: true },
-        { name: "your model", value: `\`${modelLabel}\``, inline: true },
+        { name: `${E.brain} your model`, value: `\`${modelLabel}\``, inline: true },
+        { name: `${E.settings} personality`, value: truncate(userData.customPrompt) || "standard", inline: true },
         { name: "brain size", value: `${userData.history?.length || 0}/30 messages`, inline: true },
         { name: "provider", value: "groq cloud", inline: true },
-        { name: "personality", value: userData.customPrompt || "standard", inline: true },
-        { name: "uptime", value: uptimeStr, inline: true },
+        { name: `${E.timer} uptime`, value: uptimeStr, inline: true },
         { name: "ping", value: `${ping}ms`, inline: true },
         { name: "servers", value: `${serverCount}`, inline: true },
         { name: "users", value: `${userCount}`, inline: true },
         { name: "discord.js", value: `v${discordJsVersion}`, inline: true }
       )
-      .setFooter({ text: "tuff as always" })
+      .setFooter({ text: "tuff as always · /status" })
       .setTimestamp();
 
-    return interaction.editReply({ embeds: [embed] }).catch(() => interaction.followUp({ embeds: [embed] }));
+    return interaction.editReply({ embeds: [embed] }).catch(() => interaction.followUp({ embeds: [embed] }).catch(() => {}));
   },
 };
 
@@ -88,5 +83,5 @@ function msToTime(ms) {
   if (hours) parts.push(`${hours}h`);
   if (minutes) parts.push(`${minutes}m`);
   if (seconds) parts.push(`${seconds}s`);
-  return parts.join(" ");
+  return parts.join(" ") || "0s";
 }

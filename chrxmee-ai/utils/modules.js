@@ -52,7 +52,7 @@ const MODULES = {
     emoji: "<:Developer:1525492198035161192>",
     color: 0x7289da,
     commands: [
-      "help", "status", "feedback", "video", "link", "website", "backup",
+      "help", "say", "status", "feedback", "video", "link", "website", "backup",
       "stats", "roblox", "owner", "afk",
     ],
   },
